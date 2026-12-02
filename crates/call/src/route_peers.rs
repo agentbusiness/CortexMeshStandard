@@ -8,9 +8,12 @@ use super::{FORWARD_FROM, ForwardLine, HubState, ROUTE_SETTLE, SeatOut};
 /// Decides, for every other computer, whether this computer's voice and video reach it directly
 /// or through the forwarder, and tells the forwarder who its media is for.
 ///
-/// Through the forwarder: when the call is large (this computer then sends once, however many
-/// are in it), or when the only path to that computer is a relay; and only while both computers
-/// are connected to the forwarder and that computer told its keys. A way must have been the
+/// Through the forwarder: every computer that is not on this computer's own network (a direct
+/// path over the internet, a relay, or one not known yet), and, when the call is large, the ones
+/// on it too (this computer then sends once, however many are in it); only while both computers
+/// are connected to the forwarder and that computer told its keys. A hole-punched path between
+/// two homes or offices goes through home routers and carrier NAT with nothing to absorb loss;
+/// the forwarder is one well-connected hop that sends each computer what its link can take. A way must have been the
 /// forwarder's for a few seconds before it is taken; the way back to direct is taken at once.
 /// One look after a change the clients are asked for key frames, so pictures start on the new way.
 pub(super) fn route_peers(state: &mut HubState) {
@@ -29,7 +32,7 @@ pub(super) fn route_peers(state: &mut HubState) {
     let mut to = BTreeSet::new();
     for (node, peer) in &mut state.peers {
         let reachable = state.forward.as_ref().is_some_and(|forward| forward.members.contains(node)) && peer.key.is_some();
-        let want = reachable && (crowded || peer.link.path == "relay");
+        let want = reachable && (crowded || peer.link.path != "lan");
         if want != peer.route_wanted {
             peer.route_wanted = want;
             peer.route_since = now;

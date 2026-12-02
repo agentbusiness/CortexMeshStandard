@@ -9,12 +9,14 @@ declaration (`Config::relays`); the SDK names none and runs none.
 
 ## The forwarder
 
-In a call every computer normally sends its voice and video to every other one. That stops
-working in two cases: a call of three computers or more, where each computer would send a copy to
-every other one, and two computers whose only path to each other is a relay, where everything
-travels over the relay's TCP connection. The call forwarder is for both: a computer sends its
-voice and video to it once, over its own direct UDP path, and the forwarder hands them to the
-others (`docs/calls.md`).
+A computer sends its voice and video once to the call forwarder, over its own direct UDP path,
+and the forwarder hands them to the others (`docs/calls.md`). It is used for every computer that
+is not on the sender's own network, whatever the path between them: a relay carries everything
+over its TCP connection, and a hole-punched path between two homes or offices crosses their
+routers with nothing to absorb loss. In a call of three computers or more it is used for all of
+them, so that each computer sends one copy. Only two computers on the same network in a small
+call send to each other directly. A computer that cannot reach the forwarder, or an app that
+declares none, sends directly.
 
 It is `crates/call-forwarder` (`cortex-call-forwarder`), a library that takes its lines and its
 video line from `cortex-call`. An app that runs a forwarder builds its own binary of one line,

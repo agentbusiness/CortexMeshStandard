@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.4
+
+- `cortex-call`: voice and video go through the call forwarder to every computer that is not on
+  this computer's own network, not only when the call is large or the path is a relay. A
+  two-computer call over a hole-punched internet path used to stay direct and left the forwarder
+  connected but idle. Computers on the same network still reach each other directly in a call
+  of two. Nothing changes on the wire; an app has nothing to do but take this version.
+
 ## 1.1.3
 
 - `cortex-mesh` no longer touches n0's public service at all. The endpoint is built from iroh's

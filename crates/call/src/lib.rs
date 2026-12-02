@@ -30,9 +30,10 @@
 //! - **Control.** A participant may ask to use a sharer's pointer and keys; the sharer's computer
 //!   keeps the grant and posts the input ([`control`]). Requests, answers and input travel on the
 //!   control stream between computers.
-//! - **The forwarder.** In a large call, or to a computer reached only through a relay, voice and
-//!   video are not sent to each computer but once to the call forwarder (`docs/relay.md`), which
-//!   hands them on ([`route_peers`]). They leave sealed under a key of this computer's own for
+//! - **The forwarder.** To every computer not on this computer's own network, and to all of them
+//!   in a large call, voice and video are not sent to each computer but once to the call
+//!   forwarder (`docs/relay.md`), which hands them on ([`route_peers`]). Computers on the same
+//!   network reach each other directly in a small call. They leave sealed under a key of this computer's own for
 //!   the call and signed with another ([`seal_media`]); both are told to the other computers on
 //!   the checked connections between them, never to the forwarder, so it can neither open nor
 //!   make up anything ([`open_media`]).
@@ -285,7 +286,8 @@ const VOICE_WAITING_MOST: usize = 1100;
 /// How often a hub looks at the path to each peer.
 const LINK_WATCH: std::time::Duration = std::time::Duration::from_millis(500);
 /// From this many other computers in a call on (three computers in it), everything goes through
-/// the forwarder: each computer then sends once, however many are in the call. It was five: with
+/// the forwarder, computers on the same network too: each computer then sends once, however many
+/// are in the call. It was five: with
 /// three or four other computers each sent its picture to every one of them, about 4.5 Mbit/s
 /// up, and calls of four stuttered on ordinary connections.
 const FORWARD_FROM: usize = 2;
