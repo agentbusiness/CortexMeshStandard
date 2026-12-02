@@ -1,12 +1,16 @@
 # Changelog
 
+## 1.1.5
+
+- Takes back 1.1.4: two computers in a call again send their voice and video to each other
+  directly when they have a direct path. The forwarder carries a call of three computers or more,
+  and a computer reached only through a relay, as in 1.1.3. Nothing changes on the wire; an app
+  on 1.1.4 takes this version.
+
 ## 1.1.4
 
-- `cortex-call`: voice and video go through the call forwarder to every computer that is not on
-  this computer's own network, not only when the call is large or the path is a relay. A
-  two-computer call over a hole-punched internet path used to stay direct and left the forwarder
-  connected but idle. Computers on the same network still reach each other directly in a call
-  of two. Nothing changes on the wire; an app has nothing to do but take this version.
+- `cortex-call`: voice and video went through the call forwarder to every computer not on this
+  computer's own network. Taken back in 1.1.5.
 
 ## 1.1.3
 
