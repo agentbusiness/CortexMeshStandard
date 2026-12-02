@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.6
+
+- `cortex-protocol` builds on Windows again: a plugin reaches its frame over a named pipe there,
+  and over a Unix socket elsewhere (`run_plugin`). The move into the SDK had kept only the Unix
+  socket. Nothing changes elsewhere.
+
 ## 1.1.5
 
 - Takes back 1.1.4: two computers in a call again send their voice and video to each other

@@ -359,7 +359,12 @@ pub async fn run_plugin<P: Plugin>(mut hello: Hello, plugin: Arc<P>) -> Result<(
     let env = PluginEnv::from_env()?;
     hello.pid = std::process::id();
     hello.instance = env.instance.clone();
-    let stream = tokio::net::UnixStream::connect(&env.socket).await.map_err(|error| RpcError::internal(format!("cannot connect to frame at {}: {error}", env.socket.display())))?;
+    // The frame listens on a Unix socket, and on Windows on a named pipe of the same name.
+    #[cfg(unix)]
+    let stream = tokio::net::UnixStream::connect(&env.socket).await;
+    #[cfg(windows)]
+    let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(&env.socket);
+    let stream = stream.map_err(|error| RpcError::internal(format!("cannot connect to frame at {}: {error}", env.socket.display())))?;
     let ctx = Ctx { conn: Arc::new(OnceLock::new()), env, ack: Arc::new(OnceLock::new()), ack_ready: Arc::new(Notify::new()) };
     let exit = CancellationToken::new();
     let host = Arc::new(Host {
