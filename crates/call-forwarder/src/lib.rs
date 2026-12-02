@@ -5,9 +5,9 @@
 //! and signed, and the forwarder hands them to the computers the sender names. It never has a
 //! key: it cannot open what it carries, and what it would make up fails the listeners' check.
 //!
-//! One connection per computer per call, on the forwarding protocol of the computer's app
-//! (`<software>/forward/1`, [`cortex_call::forward_alpn`]; the apps served are
-//! `FORWARDER_SOFTWARE`). The calls of two apps never meet: a call's name is its app's own.
+//! One connection per computer per call, on the forwarding protocol of the app it forwards for
+//! (`<software>/forward/1`, [`cortex_call::forward_alpn`]). That app is fixed when its forwarder
+//! is built: the app's forwarder binary is one call, `cortex_call_forwarder::main("<software>")`.
 //!
 //! - **Control**, the first two-way stream, as lines of JSON ([`cortex_call::ForwardLine`]): the
 //!   computer joins a call by a name only the call's computers can work out, and says which
@@ -116,10 +116,19 @@ pub(crate) struct Frame {
     pub record: Bytes,
 }
 
-#[tokio::main]
-async fn main() {
+/// The forwarder's whole `main`, for the calls of the app whose software id is `software`
+/// (`cortex_mesh::Config::software`). The rest of its settings come from the environment
+/// ([`settings`]).
+pub fn main(software: &str) {
     tracing_subscriber::fmt().init();
-    if let Err(error) = run::run().await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::error!(%error, "the call forwarder cannot start its async runtime");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = runtime.block_on(run::run(software)) {
         tracing::error!(%error, "the call forwarder stopped");
         std::process::exit(1);
     }

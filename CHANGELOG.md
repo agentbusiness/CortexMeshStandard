@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0
+
+- `cortex-call-forwarder` is a library: an app's forwarder binary is one line,
+  `cortex_call_forwarder::main("<software>")`, which fixes the app whose calls it forwards (no
+  `FORWARDER_SOFTWARE`). It serves that one app's protocol. The relay image is the app's
+  deployment again; the SDK builds no image. Nothing changes on the wire.
+
 ## 1.0.0
 
 The first version: the mesh standard every app carried as a copy, combined into one SDK.
@@ -33,9 +40,7 @@ The first version: the mesh standard every app carried as a copy, combined into 
   its clients' frames to `Seat`s (`docs/calls.md`). The bytes on the wire are unchanged; the
   names in them that were the app's (`<software>/forward/1`, the forwarder room digest, the
   signing context) come from `Config.software`.
-- `cortex-call-forwarder`: the call forwarder and the relay image (`crates/call-forwarder/docker/`,
-  `build-image.sh`), moved with it; it needs `FORWARDER_SOFTWARE`, the software ids of the apps
-  whose calls it carries (`docs/relay.md`).
+- `cortex-call-forwarder`: the call forwarder, moved with it (`docs/relay.md`).
 - An app must: depend on the SDK crates; re-export `cortex_protocol` from its own protocol crate;
   declare its tags, flows, priority, relays and lent methods; delete its copies; install the SDK as
   the npm package `@cortex/mesh-standard` in its theme and mesh settings packages, whose

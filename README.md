@@ -17,7 +17,7 @@ Rules for changing it: [AGENTS.md](AGENTS.md).
 | `cortex-local` | This person's folders on a computer, the cortex-network folder, the running apps |
 | `cortex-mesh` | The mesh itself; `cortex_mesh::frame` is a frame app's whole mesh plugin |
 | `cortex-call` | Audio and video calls between computers of the mesh: voice, video, control of a shared screen, the forwarder's client |
-| `cortex-call-forwarder` | The call forwarder (a program), and the relay image it runs in |
+| `cortex-call-forwarder` | The call forwarder; an app builds its binary in one line |
 | `cortex-service-kit` | Calling a shared service |
 | `cortex-stats-kit` | An app's errors, calls and model calls, recorded and delivered to a collector |
 | `cortex-model-kit` | Model output parsing and chat templating for model plugins |

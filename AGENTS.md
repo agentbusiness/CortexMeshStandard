@@ -12,7 +12,7 @@ before any change. Every rule is a hard rule: a change that breaks one is not me
 | `cortex-local` | One computer as this person has it: what is theirs alone, the cortex-network folder, the apps running there |
 | `cortex-mesh` | The mesh: identity, pairing, membership, cards, claims, lending, handover, placement, shared services, connections; `frame` is an app's whole mesh plugin |
 | `cortex-call` | A call's media between computers: hubs, seats, voice, video, control of a shared screen, the forwarder's client and its lines |
-| `cortex-call-forwarder` | The call forwarder program, and the relay image it runs in |
+| `cortex-call-forwarder` | The call forwarder; an app's forwarder binary calls its `main` with the app's software id |
 | `cortex-service-kit` | The caller's side of a shared service |
 | `cortex-stats-kit` | Recording an app's errors, calls and model calls, and delivering them to a collector |
 | `cortex-model-kit` | Engine-neutral model output parsing and chat templating |
