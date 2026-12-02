@@ -6,10 +6,10 @@
 //! keeps its records through (`cortex_protocol::contracts::graph`, `records::methods`), and the
 //! services it shares.
 
+use crate::live::{Connection, RecvStream, SendStream};
 use crate::service::Mesh;
 use cortex_protocol::contracts::mesh::Card;
 use cortex_protocol::{BoxFuture, RpcError, codes};
-use crate::live::{Connection, RecvStream, SendStream};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;

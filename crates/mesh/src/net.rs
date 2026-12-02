@@ -503,6 +503,12 @@ impl Mesh {
         if relays.is_empty() { parse(&self.config.relays) } else { relays }
     }
 
+    /// A member's address as this computer may dial it: through the relays it was bound with only
+    /// ([`own_relays_only`]).
+    fn reachable(&self, addr: EndpointAddr) -> EndpointAddr {
+        own_relays_only(addr, self.own_relays.get().map(Vec::as_slice).unwrap_or_default())
+    }
+
     /// Bind the endpoint, start the accept loop and the local-network lookup.
     pub async fn start_net(self: &Arc<Self>) -> Result<(), String> {
         let secret = self.me.secret.clone();
@@ -511,18 +517,26 @@ impl Mesh {
         // one-way stream: both limits are raised from QUIC's 100.
         let most = iroh::endpoint::VarInt::from_u32(MAX_STREAMS);
         let transport = iroh::endpoint::QuicTransportConfig::builder().max_concurrent_bidi_streams(most).max_concurrent_uni_streams(most).build();
-        let mut builder = Endpoint::builder(iroh::endpoint::presets::N0)
+        // Relays: the person's (`relays`), or the app's declared ones when none is set; never n0's
+        // public relays. A relay sees only encrypted traffic. `Minimal`, not iroh's `N0` preset:
+        // that one also publishes this computer's address to n0's public directory and looks
+        // members up there, and a member that still names n0's relay as its home would pull this
+        // computer onto that relay. Members are found by the addresses the membership log keeps,
+        // on the LAN by mDNS, and through the relays here.
+        let own = self.relays_in_use();
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .secret_key(secret)
             .alpns(vec![FRAME_ALPN.to_vec(), pairing::ALPN.to_vec(), LIVE_ALPN.to_vec(), alpns::PREVIEW.to_vec()])
-            .transport_config(transport);
-        // Relays: the person's (`relays`), or the app's declared ones when none is set; never n0's
-        // public relays. A relay sees only encrypted traffic.
-        builder = builder.relay_mode(iroh::RelayMode::custom(self.relays_in_use()));
-        let endpoint = builder.bind().await.map_err(|e| format!("cannot bind the mesh endpoint: {e}"))?;
+            .transport_config(transport)
+            .relay_mode(iroh::RelayMode::custom(own.clone()))
+            .bind()
+            .await
+            .map_err(|e| format!("cannot bind the mesh endpoint: {e}"))?;
+        let _ = self.own_relays.set(own.clone());
         match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(endpoint.id()) {
             Ok(mdns) => {
                 if let Ok(services) = endpoint.address_lookup() {
-                    services.add(mdns.clone());
+                    services.add(OwnRelaysLookup { inner: mdns.clone(), own });
                 }
                 let _ = self.mdns.set(mdns);
             }
@@ -589,7 +603,7 @@ impl Mesh {
         let Some(endpoint) = self.endpoint.get() else { return false };
         let node = member.node.clone();
         let Ok(id) = node.parse::<EndpointId>() else { return false };
-        let addr = without_public_relays(member.addrs.first().and_then(|text| serde_json::from_str::<EndpointAddr>(text).ok()).unwrap_or_else(|| EndpointAddr::new(id)));
+        let addr = self.reachable(member.addrs.first().and_then(|text| serde_json::from_str::<EndpointAddr>(text).ok()).unwrap_or_else(|| EndpointAddr::new(id)));
         match tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, FRAME_ALPN)).await {
             Ok(Ok(connection)) => {
                 self.connected(&node, connection.clone());
@@ -632,7 +646,7 @@ impl Mesh {
         let Some(member) = self.member(node) else { return Err(unreachable()) };
         let Some(endpoint) = self.endpoint.get() else { return Err(unreachable()) };
         let Ok(id) = node.parse::<EndpointId>() else { return Err(unreachable()) };
-        let addr = without_public_relays(member.addrs.first().and_then(|text| serde_json::from_str::<EndpointAddr>(text).ok()).unwrap_or_else(|| EndpointAddr::new(id)));
+        let addr = self.reachable(member.addrs.first().and_then(|text| serde_json::from_str::<EndpointAddr>(text).ok()).unwrap_or_else(|| EndpointAddr::new(id)));
         match tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, alpn)).await {
             Ok(Ok(connection)) => Ok(connection),
             _ => Err(unreachable()),
@@ -777,7 +791,7 @@ impl Mesh {
         };
         let entries = match ticket {
             Some(ticket) => {
-                let addr = without_public_relays(decode_ticket(&ticket)?);
+                let addr = self.reachable(decode_ticket(&ticket)?);
                 try_one(addr).await?
             }
             None => {
@@ -791,7 +805,7 @@ impl Mesh {
                     let next = tokio::time::timeout_at(deadline, stream.next()).await;
                     let Ok(Some(event)) = next else { break };
                     let iroh_mdns_address_lookup::DiscoveryEvent::Discovered { endpoint_info, .. } = event else { continue };
-                    let addr: EndpointAddr = endpoint_info.into();
+                    let addr = self.reachable(endpoint_info.into());
                     if addr.id == endpoint.id() || !tried.insert(addr.id) {
                         continue;
                     }
@@ -821,12 +835,46 @@ fn is_local_network(ip: &std::net::IpAddr) -> bool {
     }
 }
 
-/// A member's address without n0's public relays: an address kept from before they were dropped
-/// (or handed over by an app that still uses them) names one, and dialing it would connect there.
-pub fn without_public_relays(addr: EndpointAddr) -> EndpointAddr {
-    let public: Vec<iroh::RelayUrl> = iroh::RelayMode::Default.relay_map().urls();
+/// A member's address with only this computer's own relays: its direct addresses, and a relay
+/// only when it is one of `own`. iroh dials any relay an address names, whatever this computer's
+/// relay map holds, so an address kept from before, a ticket or an mDNS answer from a member that
+/// still names n0's public relay (or any other) would connect there. With no own relay left in
+/// it, the address gets `own`: the network's members share its relays, so the member is reached
+/// there by its key.
+pub fn own_relays_only(addr: EndpointAddr, own: &[iroh::RelayUrl]) -> EndpointAddr {
     let id = addr.id;
-    EndpointAddr::from_parts(id, addr.addrs.into_iter().filter(|transport| !matches!(transport, TransportAddr::Relay(url) if public.contains(url))))
+    let mut kept: Vec<TransportAddr> = addr.addrs.into_iter().filter(|transport| !matches!(transport, TransportAddr::Relay(url) if !own.contains(url))).collect();
+    if !kept.iter().any(|transport| matches!(transport, TransportAddr::Relay(_))) {
+        kept.extend(own.iter().cloned().map(TransportAddr::Relay));
+    }
+    EndpointAddr::from_parts(id, kept)
+}
+
+/// The LAN lookup, answering with [`own_relays_only`] addresses: a member on this network that
+/// still advertises another relay is dialed directly or through this computer's relays.
+#[derive(Debug)]
+struct OwnRelaysLookup {
+    inner: iroh_mdns_address_lookup::MdnsAddressLookup,
+    own: Vec<iroh::RelayUrl>,
+}
+
+impl iroh::address_lookup::AddressLookup for OwnRelaysLookup {
+    fn publish(&self, data: &iroh::endpoint_info::EndpointData) {
+        self.inner.publish(data);
+    }
+
+    fn resolve(&self, endpoint_id: EndpointId) -> Option<std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<iroh::address_lookup::Item, iroh::address_lookup::Error>> + Send + 'static>>> {
+        use futures_util::StreamExt;
+        let own = self.own.clone();
+        let found = self.inner.resolve(endpoint_id)?;
+        Some(Box::pin(found.map(move |answer| {
+            answer.map(|item| {
+                let (provenance, updated, user) = (item.provenance(), item.last_updated(), item.user_data());
+                let info = iroh::endpoint_info::EndpointInfo::from(own_relays_only(item.into_endpoint_addr(), &own)).with_user_data(user);
+                iroh::address_lookup::Item::new(info, provenance, updated)
+            })
+        })))
+    }
 }
 
 /// An invitation's ticket: this node's address, base32 of its JSON.

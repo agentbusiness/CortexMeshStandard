@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.3
+
+- `cortex-mesh` no longer touches n0's public service at all. The endpoint is built from iroh's
+  `Minimal` preset instead of `N0`, which also published this computer's address to n0's public
+  directory and looked members up there; a member still naming n0's relay as its home pulled
+  this computer onto that rate-limited relay, and calls through it stalled. Every address dialed
+  (a member's kept address, an invitation, an mDNS answer) now keeps its direct addresses and only
+  this computer's own relays (`own_relays_only`, replacing `without_public_relays`); with none
+  left it gets them. Nothing changes on the wire. An app has nothing to do but take this version;
+  a member on an older version keeps publishing to n0 until it is updated.
+
 ## 1.1.2
 
 - The forwarder: a computer that joins, is replaced or leaves re-routes only the computers that

@@ -182,6 +182,9 @@ pub struct Mesh {
     pub endpoint: OnceLock<Endpoint>,
     pub router: OnceLock<Router>,
     pub mdns: OnceLock<MdnsAddressLookup>,
+    /// The relays the endpoint was bound with ([`Mesh::relays_in_use`] at start): the only relays
+    /// a dial may name ([`crate::net::own_relays_only`]).
+    pub own_relays: OnceLock<Vec<iroh::RelayUrl>>,
     pub ctx: OnceLock<Ctx>,
     pairing: Mutex<Option<Pending>>,
     pub borrows: Mutex<HashMap<String, Borrow>>,
@@ -263,6 +266,7 @@ impl Mesh {
             endpoint: OnceLock::new(),
             router: OnceLock::new(),
             mdns: OnceLock::new(),
+            own_relays: OnceLock::new(),
             ctx: OnceLock::new(),
             pairing: Mutex::new(None),
             borrows: Mutex::new(HashMap::new()),
