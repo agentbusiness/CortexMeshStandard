@@ -1,33 +1,34 @@
-use std::sync::Mutex;
+use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 use cortex_call::{ForwardLine, KEY_ASK_FIRST, KEY_ASK_LONGEST, LineHandle, LinePut, line_put, new_line};
 
+use crate::write_lines::encode;
 use crate::write_video::write_video;
-use crate::{Frame, OutKey, Room, VideoOut};
+use crate::{Frame, OutKey, Paths, Sending, VideoOut, lock};
 
 /// How long a computer must take every frame before it is sent one more temporal layer.
 const RAISE_AFTER: Duration = Duration::from_secs(4);
 
-/// One video frame of the computer `node`: to every computer it named that is in the room, on
-/// that sender's stream to it. A computer that is behind is sent fewer temporal layers, and after
-/// a base-layer frame that could not be sent, nothing more of that group: it could not be
-/// decoded. The sender is then asked for a key frame (spaced out while that computer keeps
-/// falling behind), and a key frame always goes in ahead of what is left of the old group.
-pub(crate) fn forward_frame(room: &Mutex<Room>, node: &str, kind: u8, place: u8, frame: Frame) {
-    let mut held = room.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let held = &mut *held;
-    let Some(sender) = held.members.get(node) else { return };
-    let slot = sender.slot;
+/// One video frame of a computer: to every computer it named that is in the room, on that
+/// sender's stream to it. A computer that is behind is sent fewer temporal layers, and after a
+/// base-layer frame that could not be sent, nothing more of that group: it could not be decoded.
+/// The sender is then asked for a key frame (spaced out while that computer keeps falling
+/// behind), and a key frame always goes in ahead of what is left of the old group.
+pub(crate) fn forward_frame(sending: &Sending, kind: u8, place: u8, frame: Frame) {
+    let mut paths = lock(&sending.paths);
+    let Paths { listeners, outs } = &mut *paths;
     let now = Instant::now();
-    for other in &sender.to {
-        let Some(listener) = held.members.get(other) else { continue };
-        let key = OutKey { to: other.clone(), slot, place, kind };
-        let out = held.outs.entry(key.clone()).or_insert_with(|| {
-            let line = new_line();
-            tokio::spawn(write_video(listener.connection.clone(), kind, slot, place, line.clone()));
-            VideoOut { line: LineHandle(line), key_asked: None, key_wait: KEY_ASK_FIRST, max_layer: u8::MAX, last_drop: None, broken: false }
-        });
+    for listener in listeners.iter() {
+        let key = OutKey { to: listener.node, place, kind };
+        let out = match outs.entry(key) {
+            Entry::Occupied(occupied) => occupied.into_mut(),
+            Entry::Vacant(vacant) => {
+                let line = new_line();
+                tokio::spawn(write_video(listener.connection.clone(), kind, sending.slot, place, line.clone()));
+                vacant.insert(VideoOut { epoch: listener.epoch, line: LineHandle(line), key_asked: None, key_wait: KEY_ASK_FIRST, max_layer: u8::MAX, last_drop: None, broken: false })
+            }
+        };
         if frame.layer > out.max_layer {
             continue;
         }
@@ -56,12 +57,12 @@ pub(crate) fn forward_frame(room: &Mutex<Room>, node: &str, kind: u8, place: u8,
                             out.key_wait = if since >= KEY_ASK_LONGEST * 2 { KEY_ASK_FIRST } else { (out.key_wait * 2).min(KEY_ASK_LONGEST) };
                         }
                         out.key_asked = Some(now);
-                        let _ = sender.lines.try_send(ForwardLine::Keyframe { place, kind });
+                        let _ = sending.lines.try_send(encode(&ForwardLine::Keyframe { place, kind }));
                     }
                 }
             }
             LinePut::Closed => {
-                held.outs.remove(&key);
+                outs.remove(&key);
             }
         }
     }

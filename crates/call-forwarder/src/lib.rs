@@ -34,6 +34,7 @@ mod read_group;
 mod read_line;
 mod read_videos;
 mod read_voice;
+mod route;
 mod run;
 mod serve_member;
 mod settings;
@@ -41,12 +42,13 @@ mod tell_members;
 mod write_lines;
 mod write_video;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use cortex_call::{ForwardLine, LineHandle};
+use cortex_call::LineHandle;
+use iroh::PublicKey;
 use iroh::endpoint::Connection;
 use tokio::sync::mpsc;
 
@@ -58,44 +60,67 @@ pub(crate) const MOST_LISTENERS: usize = 256;
 
 /// Everything the forwarder holds.
 pub(crate) struct Forwarder {
-    /// The only computers served, by id; `None`: any computer.
-    pub allow: Option<BTreeSet<String>>,
+    /// The only computers served; `None`: any computer.
+    pub allow: Option<BTreeSet<PublicKey>>,
     pub rooms: Mutex<HashMap<String, Arc<Mutex<Room>>>>,
 }
 
-/// The computers of one call that are connected now.
+/// The computers of one call that are connected now. It is locked only when one joins, leaves or
+/// names its listeners; media never touches it ([`Sending`]).
 #[derive(Default)]
 pub(crate) struct Room {
-    pub members: BTreeMap<String, Member>,
+    pub members: HashMap<PublicKey, Member>,
     pub next_slot: u16,
     pub next_epoch: u64,
-    pub outs: HashMap<OutKey, VideoOut>,
 }
 
 /// One computer in a call.
 pub(crate) struct Member {
-    /// The number its media arrives under at the others.
-    pub slot: u16,
     /// Which connection of that computer: a later one replaces an earlier one.
     pub epoch: u64,
     pub connection: Connection,
-    pub lines: mpsc::Sender<ForwardLine>,
-    /// The computers its media is for.
-    pub to: BTreeSet<String>,
     /// The room for datagrams when none waits: what waits is this less the room now.
+    pub datagram_room: usize,
+    /// The computers it named as its listeners.
+    pub to: BTreeSet<PublicKey>,
+    pub sending: Arc<Sending>,
+}
+
+/// One computer's media on its way out. Its readers hold it, so a packet or a frame takes this
+/// lock alone and looks nothing up; the room fills in `paths` when it changes ([`route::route`]).
+pub(crate) struct Sending {
+    /// The number its media arrives under at the others.
+    pub slot: u16,
+    /// Its control stream, each line already encoded.
+    pub lines: mpsc::Sender<Bytes>,
+    pub paths: Mutex<Paths>,
+}
+
+pub(crate) struct Paths {
+    /// The computers it named that are in the call now, over their connection now.
+    pub listeners: Arc<[Listener]>,
+    /// Its video on its way to each of them.
+    pub outs: HashMap<OutKey, VideoOut>,
+}
+
+pub(crate) struct Listener {
+    pub node: PublicKey,
+    pub epoch: u64,
+    pub connection: Connection,
     pub datagram_room: usize,
 }
 
-/// One sender's video on its way to one computer.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// One kind of video at one place of a sender, on its way to one computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct OutKey {
-    pub to: String,
-    pub slot: u16,
+    pub to: PublicKey,
     pub place: u8,
     pub kind: u8,
 }
 
 pub(crate) struct VideoOut {
+    /// The connection of the computer it goes to.
+    pub epoch: u64,
     pub line: LineHandle<Frame>,
     /// When the sender was last asked for a key frame for this computer, and how long until it
     /// may be asked again.
@@ -114,6 +139,11 @@ pub(crate) struct Frame {
     pub key: bool,
     pub layer: u8,
     pub record: Bytes,
+}
+
+/// `mutex` held; a holder that panicked left nothing half done that matters here.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The forwarder's whole `main`, for the calls of the app whose software id is `software`

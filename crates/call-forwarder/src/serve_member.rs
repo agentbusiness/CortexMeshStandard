@@ -10,7 +10,6 @@ use crate::read_control::read_control;
 use crate::read_line::read_line;
 use crate::read_videos::read_videos;
 use crate::read_voice::read_voice;
-use crate::tell_members::tell_members;
 use crate::write_lines::write_lines;
 use crate::{Forwarder, LONGEST_ROOM};
 
@@ -21,10 +20,9 @@ const LINES_QUEUE: usize = 64;
 /// voice and video are handed to the computers it names, and when the connection ends it leaves
 /// the room. A computer that is not served, or that does not say which room, is closed.
 pub(crate) async fn serve_member(forwarder: Arc<Forwarder>, connection: Connection) {
-    let node = connection.remote_id().to_string();
-    let short = node[..node.len().min(10)].to_string();
+    let node = connection.remote_id();
     if forwarder.allow.as_ref().is_some_and(|allow| !allow.contains(&node)) {
-        tracing::info!(node = %short, "a computer that is not served asked for the forwarder; closed");
+        tracing::info!(node = %node.fmt_short(), "a computer that is not served asked for the forwarder; closed");
         connection.close(1u32.into(), b"not served");
         return;
     }
@@ -37,21 +35,21 @@ pub(crate) async fn serve_member(forwarder: Arc<Forwarder>, connection: Connecti
             return;
         }
     };
+    let short = &room[..room.floor_char_boundary(10)];
     let (lines, receiver) = mpsc::channel(LINES_QUEUE);
-    let (shared, epoch) = join_room(&forwarder, &room, &node, &connection, lines);
-    tracing::info!(node = %short, room = %&room[..room.len().min(10)], "a computer joined a call's forwarding");
     let writer = tokio::spawn(write_lines(send, receiver));
-    tell_members(&shared);
-    let voice = tokio::spawn(read_voice(shared.clone(), node.clone(), connection.clone()));
-    let videos = tokio::spawn(read_videos(shared.clone(), node.clone(), connection.clone()));
+    let (shared, epoch, sending) = join_room(&forwarder, &room, node, &connection, lines);
+    tracing::info!(node = %node.fmt_short(), room = short, "a computer joined a call's forwarding");
+    let voice = tokio::spawn(read_voice(sending.clone(), connection.clone()));
+    let videos = tokio::spawn(read_videos(sending, connection.clone()));
     tokio::select! {
-        () = read_control(shared.clone(), node.clone(), epoch, recv, pending) => {}
+        () = read_control(shared, node, epoch, recv, pending) => {}
         _ = connection.closed() => {}
     }
     connection.close(0u32.into(), b"left");
     voice.abort();
     videos.abort();
     writer.abort();
-    leave_room(&forwarder, &room, &node, epoch);
-    tracing::info!(node = %short, room = %&room[..room.len().min(10)], "a computer left a call's forwarding");
+    leave_room(&forwarder, &room, node, epoch);
+    tracing::info!(node = %node.fmt_short(), room = short, "a computer left a call's forwarding");
 }

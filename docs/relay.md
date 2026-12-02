@@ -38,7 +38,7 @@ Its other settings come from the environment:
 | `FORWARDER_SECRET` | its key, 64 hex digits (needed) |
 | `FORWARDER_PORT` | its UDP port; 7843 |
 | `FORWARDER_RELAY` | the relay computers find it through, by URL |
-| `FORWARDER_ALLOW` | the ids of the only computers it serves, with commas between them; empty: any |
+| `FORWARDER_ALLOW` | the ids of the only computers it serves, with commas between them; empty: any; an id that is not one stops it from starting |
 
 - **It cannot listen in.** Each computer seals its voice and video under a key it makes for the
   call and tells only the other computers in the call, on the checked connections between them.

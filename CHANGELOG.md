@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.1
+
+- The forwarder is faster, with nothing changed on the wire. A voice packet or a video frame
+  takes only its sender's lock and looks nothing up: the room is locked only when a computer
+  joins, leaves or names its listeners, and then works out each sender's listeners once. Computer
+  ids are keys, not text, so a frame no longer copies an id per listener. A frame is read
+  without first zeroing its buffer, the members line is encoded once for everyone, and lines go
+  out without another copy. A room name that is not plain ASCII could panic the computer's
+  connection right after it joined and leave it in the room for good; it no longer can.
+- `FORWARDER_ALLOW`: an entry that is not a computer's id stops the forwarder from starting. It
+  used to be ignored without a word.
+
 ## 1.1.0
 
 - `cortex-call-forwarder` is a library: an app's forwarder binary is one line,
