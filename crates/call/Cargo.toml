@@ -1,0 +1,33 @@
+[package]
+name = "cortex-call"
+description = "Calls between the apps of a mesh: voice (Opus with Deep Redundancy), video, shared screens and control of a shared screen over the mesh's live connections, and the call forwarder's wire. An app declares its rooms (`Rooms`); the engine (`Calls`) does the rest."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+cortex-mesh.workspace = true
+cortex-protocol.workspace = true
+aes-gcm.workspace = true
+bytes.workspace = true
+hex.workspace = true
+# The forwarder's address and a live connection's close reason.
+iroh.workspace = true
+opusic-c.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+uuid.workspace = true
+
+# Control of a shared screen: macOS posts the input; elsewhere control is refused.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
+core-graphics.workspace = true
+
+[lints]
+workspace = true

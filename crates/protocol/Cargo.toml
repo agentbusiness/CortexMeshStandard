@@ -1,0 +1,33 @@
+[package]
+name = "cortex-protocol"
+description = "The Cortex Plugin Protocol (CPP/1): framing, the RPC connection, the plugin runtime and the contracts of the mesh standard."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# JSON objects keep their key order through parse and serialize (a relayed schema keeps its
+# property order). Opt-in: it makes every `serde_json::Value` in the build larger.
+preserve_order = ["serde_json/preserve_order"]
+frontier = []
+graph = []
+host = []
+mesh = ["frontier", "graph", "model", "service"]
+model = []
+reports = []
+sandbox = []
+service = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "rt", "macros", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

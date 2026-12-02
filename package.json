@@ -1,0 +1,18 @@
+{
+  "name": "@cortex/mesh-standard",
+  "version": "1.0.0",
+  "description": "The mesh SDK's UI: the theme and the Settings > Mesh page, as sources an app's plugin packages build with their own @cortex/sdk.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "private": true,
+  "files": [
+    "ui"
+  ],
+  "exports": {
+    "./settings-mesh": "./ui/settings-mesh/src/index.tsx",
+    "./theme-cortex": "./ui/theme-cortex/src/index.tsx"
+  },
+  "bin": {
+    "cortex-build-theme": "ui/theme-cortex/build-theme.mjs"
+  }
+}

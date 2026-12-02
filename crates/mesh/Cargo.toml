@@ -1,0 +1,37 @@
+[package]
+name = "cortex-mesh"
+description = "The mesh: this person's computers and apps linked by key, pairing, the signed membership log, capability cards, model claims, lending and handover, shared services and sharing. An app declares itself (`Config`) and implements `Host`; `frame` is the host for apps with a frame."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+cortex-protocol = { workspace = true, features = ["mesh"] }
+cortex-local.workspace = true
+cortex-stats-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tokio-tungstenite.workspace = true
+futures-util = { workspace = true, features = ["sink", "std"] }
+iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
+spake2.workspace = true
+sha2.workspace = true
+rand.workspace = true
+hex.workspace = true
+data-encoding.workspace = true
+sysinfo.workspace = true
+# Container images sent to a member as their `docker save` entries (`src/images.rs`).
+tar.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Whether the computer is on mains power (`card.rs`).
+windows-sys = { workspace = true, features = ["Win32_System_Power"] }
+
+[lints]
+workspace = true

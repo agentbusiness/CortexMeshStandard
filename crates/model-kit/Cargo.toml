@@ -1,0 +1,20 @@
+[package]
+name = "cortex-model-kit"
+description = "Engine-neutral model parsing, repetition, progress and chat templating, for every app's model plugins."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cortex-protocol = { workspace = true, features = ["model"] }
+tokenizers = { workspace = true, features = ["fancy-regex"] }
+minijinja = { workspace = true, features = ["json", "preserve_order", "loop_controls", "serde"] }
+minijinja-contrib = { workspace = true, features = ["pycompat"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true

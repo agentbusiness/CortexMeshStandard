@@ -1,0 +1,42 @@
+# Changelog
+
+## 1.0.0
+
+The first version: the mesh standard every app carried as a copy, combined into one SDK.
+
+- One copy of the protocol, the mesh contracts, the mesh core and the kits, the union of every
+  app's additions (sharing, picture-model lending through declared methods, GPU and serving cards,
+  `model.metrics`, `model.extract`, frame plugin retirement).
+- Nothing of any app is in the SDK: software ids, app names, priorities, tags, flows, default
+  relays and lent methods are each app's declarations.
+- `cortex-local`: the cortex-network folder, this person's own folders on each system, and the
+  registry of running apps, in one place.
+- `Config.hands_over`: an app that cannot stop its own model while another serves it keeps it.
+- Added on the wire (additive, still `mesh@1`): `Card.standard`, `Card.app`, `MeshStatus.handed`.
+- A tag or flow missing on the wire now decodes to empty, and the receiving app applies its
+  declared default (it used to decode to `coding`).
+- `cortex-mesh`: the whole mesh, one copy. An app declares itself in `Config` and implements
+  `Host`; an app with a frame runs `frame::main` as its mesh plugin (`docs/app.md`).
+- `cortex-protocol` adds `contracts::graph` (the memory methods the mesh keeps its records
+  through), `model::CATEGORY`, `model::CONTRACT`, `model::methods::LENT`, `model::topics::STATE`,
+  `mesh::CATEGORY`, `mesh::CONTRACT`, `frame::STATE_ACTIVE`, `frame::transports`; it drops the
+  apps' tags, pictures, default flows and the frontier prefix (`frontier::LENT` is the list).
+- `cortex_stats_kit::bucket_of(ms, len)` takes the bucket length: `calls` rows stay hourly
+  (`reports::ROW_BUCKET_MS`), `models` rows five-minute (`SUMMARY_MS`).
+- `ui/`: the theme (`theme-cortex`) and the Settings > Mesh page (`settings-mesh`), one copy. The
+  page names apps as their cards do (`Card.app`), shows `MeshStatus.handed`, groups members by
+  the machine key the log declares, and switches `mesh.allow` per computer. The theme's ground
+  extension is `org.cortex.ground`.
+- `cortex-call`: the call engine (voice with Opus and its redundancy, video by groups of pictures
+  and temporal layers, control of a shared screen, the forwarder's client, sealing and signing of
+  forwarded media), moved from the first app that had calls. An app implements `Rooms` and feeds
+  its clients' frames to `Seat`s (`docs/calls.md`). The bytes on the wire are unchanged; the
+  names in them that were the app's (`<software>/forward/1`, the forwarder room digest, the
+  signing context) come from `Config.software`.
+- `cortex-call-forwarder`: the call forwarder and the relay image (`crates/call-forwarder/docker/`,
+  `build-image.sh`), moved with it; it needs `FORWARDER_SOFTWARE`, the software ids of the apps
+  whose calls it carries (`docs/relay.md`).
+- An app must: depend on the SDK crates; re-export `cortex_protocol` from its own protocol crate;
+  declare its tags, flows, priority, relays and lent methods; delete its copies; install the SDK as
+  the npm package `@cortex/mesh-standard` in its theme and mesh settings packages, whose
+  `src/index.tsx` re-exports `@cortex/mesh-standard/theme-cortex` or `/settings-mesh`.

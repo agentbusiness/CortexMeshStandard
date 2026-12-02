@@ -1,0 +1,19 @@
+[package]
+name = "cortex-sandbox-kit"
+description = "The write sandbox commands run in (macOS sandbox-exec, Linux Landlock)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cortex-protocol = { workspace = true, features = ["sandbox"] }
+cortex-local.workspace = true
+cortex-shared-models.workspace = true
+regex.workspace = true
+libc.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

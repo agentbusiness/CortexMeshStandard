@@ -1,0 +1,15 @@
+[package]
+name = "cortex-shared-models"
+description = "The models folder every app on a computer shares (~/.cortex-models): its layout, the download lock, and the move of an app's own old model folders into it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+tracing.workspace = true
+cortex-local.workspace = true
+
+[lints]
+workspace = true

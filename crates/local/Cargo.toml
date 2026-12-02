@@ -1,0 +1,21 @@
+[package]
+name = "cortex-local"
+description = "This person's own folders on one computer (what is theirs alone on each system), the cortex-network folder, and the registry of the apps running there."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(not(unix))'.dependencies]
+sysinfo.workspace = true
+
+[lints]
+workspace = true

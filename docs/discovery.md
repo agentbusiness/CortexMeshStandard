@@ -1,0 +1,53 @@
+# Identity, pairing and membership
+
+## Identity
+
+Each app installation is a node with one Ed25519 key, made on first start and kept in the Keychain
+(macOS) or the Secret Service (Linux) under `<app> mesh identity`, the home folder as account. A
+node id is the public key in hex. The key never leaves the store; a model never holds it.
+
+Every app of this person on one computer also reads one **machine key** (`cortex-network machine`).
+It never connects; it signs the apps of its own computer into the network, so an app that starts
+while the others are closed takes its place without an invitation.
+
+## The computer
+
+`cortex_local` owns what is this person's on a computer:
+
+- the cortex-network folder `~/.cortex-network` (0700; `CORTEX_NETWORK_DIR` moves it), used only
+  when it is this person's alone;
+- `apps/<software>-<node>.json` (0600): every running app declares itself there — node, software,
+  name, home folder, process id, loopback addresses. The others dial it over loopback. A file whose
+  process is gone is ignored.
+- `network.json`: the membership log as the app that changed it last left it, guarded against
+  rollback by a hash kept in the Keychain.
+
+## Pairing
+
+Two computers join with a four-word code (256 words, 32 bits). The joiner opens `cortex/pair/2`
+to the inviter (found on the local network by mDNS, or named by the invitation's ticket); both run
+SPAKE2 over the code, and the confirmation covers both connection keys, so a relay in the middle
+fails. The joiner sends its signed record; the inviter answers with the membership log extended by
+it. One invitation admits one joiner and allows three attempts.
+
+## Membership
+
+The membership log is signed, append-only and held by every member. Each entry says what changed
+(a member added or renamed, its addresses, a member revoked), who signed it and the hash of the
+entry before. A node is a member when a valid chain says so; a connection from any other key is
+closed at once. A removal takes effect from a point of the chain: what the removed key said after
+it, and whoever it admitted after it, counts for nothing.
+
+## Connections
+
+One QUIC connection per member (iroh): direct on the local network, hole-punched or relayed
+elsewhere. Relays are what the app declares (its config's `relays`, else the app's declared
+default); no public relay is used unless declared.
+
+| ALPN | Carries |
+|---|---|
+| `cortex/frame/1` | requests between members, one stream each |
+| `cortex/pair/2` | the pairing exchange |
+| `cortex/preview/1` | a member's look at a running app shared with it |
+| `cortex/gateway/1` | the share gateway reaching back on a connection this computer opened |
+| `cortex/live/1` | a member's live connection, when the app serves one |
