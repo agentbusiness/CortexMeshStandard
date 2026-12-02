@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.2
+
+- The forwarder: a computer that joins, is replaced or leaves re-routes only the computers that
+  named it (and itself), not the whole room, so a join in a call of hundreds costs what it
+  touches.
+- `cortex-mesh`: a computer takes up to 1024 one-way streams at once on a connection, as it
+  already did two-way streams (QUIC's default is 100). A forwarder sends each sender's video on
+  its own one-way stream, so above about 100 senders in a call the rest of the video stalled.
+
 ## 1.1.1
 
 - The forwarder is faster, with nothing changed on the wire. A voice packet or a video frame

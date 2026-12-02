@@ -32,7 +32,7 @@ pub(crate) fn join_room(forwarder: &Forwarder, room: &str, node: PublicKey, conn
     let sending = Arc::new(Sending { slot, lines, paths: Mutex::new(Paths { listeners: Arc::new([]), outs: HashMap::new() }) });
     let member = Member { epoch, connection: connection.clone(), datagram_room: connection.datagram_send_buffer_space(), to: BTreeSet::new(), sending: sending.clone() };
     held.members.insert(node, member);
-    route(&held);
+    route(&held, node);
     tell_members(&held);
     drop(held);
     (shared, epoch, sending)

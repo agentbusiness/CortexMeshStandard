@@ -66,7 +66,8 @@ const CARD_STEP: Duration = Duration::from_secs(3);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a member has to take a new stream (a request): milliseconds on a live connection.
 const OPEN_STREAM: Duration = Duration::from_secs(5);
-/// Streams a member may hold open at once on one connection (a forwarded app's module requests).
+/// Streams a member may hold open at once on one connection, each way (a forwarded app's module
+/// requests; a forwarder's video, one stream per sender).
 const MAX_STREAMS: u32 = 1024;
 
 // --- accepting ---------------------------------------------------------------------------------
@@ -506,8 +507,10 @@ impl Mesh {
     pub async fn start_net(self: &Arc<Self>) -> Result<(), String> {
         let secret = self.me.secret.clone();
         // A forwarded development build opens hundreds of module requests at once, each its own
-        // stream: the limit of streams a member may open at once is raised from QUIC's 100.
-        let transport = iroh::endpoint::QuicTransportConfig::builder().max_concurrent_bidi_streams(iroh::endpoint::VarInt::from_u32(MAX_STREAMS)).build();
+        // stream, and a call forwarder sends each sender's video in a call of hundreds on its own
+        // one-way stream: both limits are raised from QUIC's 100.
+        let most = iroh::endpoint::VarInt::from_u32(MAX_STREAMS);
+        let transport = iroh::endpoint::QuicTransportConfig::builder().max_concurrent_bidi_streams(most).max_concurrent_uni_streams(most).build();
         let mut builder = Endpoint::builder(iroh::endpoint::presets::N0)
             .secret_key(secret)
             .alpns(vec![FRAME_ALPN.to_vec(), pairing::ALPN.to_vec(), LIVE_ALPN.to_vec(), alpns::PREVIEW.to_vec()])

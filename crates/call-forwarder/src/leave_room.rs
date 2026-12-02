@@ -25,6 +25,6 @@ pub(crate) fn leave_room(forwarder: &Forwarder, room: &str, node: PublicKey, epo
         return;
     }
     drop(rooms);
-    route(&held);
+    route(&held, node);
     tell_members(&held);
 }

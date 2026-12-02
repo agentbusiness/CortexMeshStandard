@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
+use iroh::PublicKey;
+
 use crate::{Listener, Member, Room, lock};
 
-/// After the room changed: every computer's media goes to the computers it named that are in it
-/// now, over their connection now.
-pub(crate) fn route(room: &Room) {
-    for member in room.members.values() {
-        route_member(room, member);
+/// The computer `node` joined `room`, was replaced in it or left it: the computers that named it,
+/// and it while it is in, are routed again. Nobody else's way changed, so in a large call a join
+/// costs what it touches, not the whole room.
+pub(crate) fn route(room: &Room, node: PublicKey) {
+    for (other, member) in &room.members {
+        if *other == node || member.to.contains(&node) {
+            route_member(room, member);
+        }
     }
 }
 
