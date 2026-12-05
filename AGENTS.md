@@ -98,3 +98,13 @@ before any change. Every rule is a hard rule: a change that breaks one is not me
 3. Raise the version.
 4. Build every app on it (`cargo build` of each workspace that depends on it).
 5. Only the owner commits, tags and pushes.
+
+## Committing and pushing
+
+- Every commit and tag is made as `agentbusiness <businessagent@agentmail.to>`, this repository's
+  local `user.name` and `user.email`. Set them with `git config --local` if they are missing.
+- Push to `origin` as it is: `git@github-cortexmeshstandard:agentbusiness/CortexMeshStandard.git`,
+  the SSH host alias that uses this repository's deploy key. Never change the remote, the key or
+  the credentials to push.
+- A commit message, tag or pull request never names a co-author: no `Co-Authored-By` line, no
+  "Generated with" line, no attribution to a tool or an assistant. This is strictly forbidden.
