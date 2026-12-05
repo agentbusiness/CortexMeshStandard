@@ -20,10 +20,11 @@
 //! An app that serves before this one on this computer takes the tags it serves over
 //! ([`crate::handover`]): this app's own model of those tags is no option, and that app's ranks as
 //! this app's own would (tier 0).
-//! Another computer's model ranks before another app's on this computer (tier `machine`): the apps
-//! here share this computer's GPU, so a call sent to one of them adds little while another
-//! computer is free (seen: an ingest's overflow went to a second model on its own computer while
-//! a free one on the local network waited).
+//! This computer comes first in every case: a model here (this app's own, the one it handed its
+//! tags to, or another app's) takes the call when it is free, before any other computer, whatever
+//! their sizes; only when none here is free does the call go to the local network, then farther
+//! (seen: a person's turn sent every step to a busy laptop over the relay while the model on its
+//! own computer waited free, each step taking minutes).
 //! A claim whose tag no model has yet waits for one: it looks again whenever the models change
 //! (a model plugin here starts or swaps, a member connects, goes or sends its card), keeping its
 //! place, so the longest waiting call of that tag is first when a tagged model comes up.
@@ -127,7 +128,8 @@ struct ModelOption {
     rank: usize,
     name: String,
     model_id: String,
-    /// 0 this app's own model, 1 local network, 2 remote, 3 another app on this computer.
+    /// How near it is ([`Mesh::tier_of`]): 0 this app's own model, 1 another app on this computer,
+    /// 2 local network, 3 remote.
     tier: u8,
     weights: u64,
     tok_s: f64,
@@ -343,9 +345,9 @@ impl Mesh {
         info.file_bytes
     }
 
-    /// Every model tagged for one of `tags` the session could use, best first: the better tag, the
-    /// strongest, then the one its prompt is cached on, then this computer, the local network,
-    /// remote, then the faster.
+    /// Every model tagged for one of `tags` the session could use, best first: the better tag, then
+    /// the nearest (this computer, the local network, remote), then the strongest, the one its
+    /// prompt is cached on, then the faster.
     /// A prompt of `tokens` goes only to a model whose conversation holds it (seen: an agent's
     /// 80k prompt sent to a member whose load holds 64k, and the run failed); when none does, to
     /// the largest.
@@ -393,7 +395,6 @@ impl Mesh {
         for member in self.members().into_values().filter(|member| member.node != me) {
             let Some(connection) = conns.get(&member.node) else { continue };
             let Some(card) = cards.get(&member.node) else { continue };
-            // Another app on this computer shares its GPU: it comes after the other computers.
             let tier = self.tier_of(member.local, card, connection);
             for model in &card.models {
                 if family.as_deref().is_some_and(|family| !family.is_empty() && model.family != family) {
@@ -446,9 +447,9 @@ impl Mesh {
         options.sort_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
+                .then(a.tier.cmp(&b.tier))
                 .then(b.weights.cmp(&a.weights))
                 .then((Some(&b.node) == last.as_ref()).cmp(&(Some(&a.node) == last.as_ref())))
-                .then(a.tier.cmp(&b.tier))
                 .then(b.tok_s.partial_cmp(&a.tok_s).unwrap_or(std::cmp::Ordering::Equal))
         });
         options
@@ -586,8 +587,8 @@ impl Mesh {
         }
         let tier = match option.tier {
             0 => "local",
-            1 => "lan",
-            3 => "machine",
+            1 => "machine",
+            2 => "lan",
             _ => "remote",
         };
         Ok(Placement {

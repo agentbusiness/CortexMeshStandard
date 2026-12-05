@@ -40,15 +40,16 @@ impl Mesh {
     }
 
     /// How near a member's model is, the nearest first: an app on this computer that serves
-    /// before this one (0), a computer on the local network (1), one farther (2), another app on
-    /// this computer, which shares its GPU (3).
+    /// before this one (0, in place of this app's own), another app on this computer (1), a
+    /// computer on the local network (2), one farther (3). This computer comes first in every
+    /// case: a call runs here when a model here is free, and goes out only when none is.
     pub(crate) fn tier_of(&self, local: bool, card: &Card, connection: &iroh::endpoint::Connection) -> u8 {
         if local {
-            if self.serves_before_me(card) { 0 } else { 3 }
+            if self.serves_before_me(card) { 0 } else { 1 }
         } else if Self::path_of(connection).0 == "lan" {
-            1
-        } else {
             2
+        } else {
+            3
         }
     }
 

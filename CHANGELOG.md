@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.1
+
+- Claims, placement and borrowing put this computer first in every case: a free model here (the
+  app's own, the one it hands its tags to, or another app's on the same computer) takes a call
+  before any other computer, whatever their sizes; the local network comes next, remote members
+  last. Before, a larger model elsewhere won over a free one here, and another app's model on
+  this computer ranked after every other computer. The `tier` a placement names keeps its words
+  (`local`, `machine`, `lan`, `remote`). Nothing changes on the wire; an app takes this version as
+  it is.
+
 ## 1.2.0
 
 - The standard reports pipeline accepts five-minute camera quality summaries. An app can hand `camera` rows to its statistics writer. Upgrade the collector to see bitrate, resolution, frame skips and network measurements. Older collectors continue receiving the earlier tables.

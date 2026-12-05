@@ -2,9 +2,10 @@
 //! turn or an agent asks once (`mesh.place`), and from then on the frame routes that session's
 //! model calls (its `cache_key` is the session id) to the chosen computer until `mesh.place.end`.
 //!
-//! The best free model wins, wherever it runs: the strongest first (of one family, the larger
-//! weights: more bits per weight or more parameters), then this computer, the local network,
-//! remote members, then the faster one. Only a model of the same family as this computer's, and
+//! The nearest free model wins: this computer first in every case, then the local network, then
+//! remote members; among equally near ones the strongest (of one family, the larger weights: more
+//! bits per weight or more parameters), then the faster one. A session goes to another computer
+//! only when no model here is free. Only a model of the same family as this computer's, and
 //! tagged for the session's work counts. A model is taken only when it is free: running nothing
 //! (an agent must not slow another's tokens down) or, for a person's turn, nothing a person
 //! waits for (the engine gives a person's request every step over agent work). A person's turn
@@ -39,17 +40,17 @@ pub(crate) struct Candidate {
     model_id: String,
     /// The model on that computer (its card's `plugin`); empty for this computer's.
     pub(crate) plugin: String,
-    /// 0 this app's own model, 1 local network, 2 remote, 3 another app on this computer (it
-    /// shares this computer's GPU, so it comes after the other computers).
+    /// How near it is ([`Mesh::tier_of`]): 0 this app's own model, 1 another app on this computer,
+    /// 2 local network, 3 remote.
     tier: u8,
     /// The model's files on disk: within one family, the larger the stronger.
     pub(crate) weights: u64,
     tok_s: f64,
 }
 
-/// Best first: the strongest model, then the nearest computer, then the faster one.
+/// Best first: the nearest computer, then the strongest model, then the faster one.
 pub(crate) fn best_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
-    b.weights.cmp(&a.weights).then(a.tier.cmp(&b.tier)).then(b.tok_s.partial_cmp(&a.tok_s).unwrap_or(std::cmp::Ordering::Equal))
+    a.tier.cmp(&b.tier).then(b.weights.cmp(&a.weights)).then(b.tok_s.partial_cmp(&a.tok_s).unwrap_or(std::cmp::Ordering::Equal))
 }
 
 struct Local {
@@ -221,7 +222,11 @@ impl Mesh {
                             name: candidate.name,
                             model_id: candidate.model_id,
                             plugin: candidate.plugin,
-                            tier: if candidate.tier == 1 { "lan".to_owned() } else { "remote".to_owned() },
+                            tier: match candidate.tier {
+                                1 => "machine".to_owned(),
+                                2 => "lan".to_owned(),
+                                _ => "remote".to_owned(),
+                            },
                         });
                     }
                     Err(error) => tracing::debug!(member = %candidate.name, %error, "could not route a session to a member"),

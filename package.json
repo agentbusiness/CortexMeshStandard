@@ -1,6 +1,6 @@
 {
   "name": "@cortex/mesh-standard",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "The mesh SDK's UI: the theme and the Settings > Mesh page, as sources an app's plugin packages build with their own @cortex/sdk.",
   "license": "Apache-2.0",
   "type": "module",
