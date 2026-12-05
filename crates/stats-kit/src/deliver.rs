@@ -260,7 +260,7 @@ impl Outbox {
             }
             return round;
         }
-        let pending = if std::mem::take(&mut self.backlog) {
+        let mut pending = if std::mem::take(&mut self.backlog) {
             let root = root.to_owned();
             let mut outbox = std::mem::take(self);
             let (outbox, pending) = tokio::task::spawn_blocking(move || {
@@ -274,6 +274,9 @@ impl Outbox {
         } else {
             queued
         };
+        // A collector on the previous standard can accept the earlier tables before it
+        // rejects the camera table. Leave camera rows pending for its upgrade.
+        pending.sort_by_key(|file| file.table == cortex_protocol::contracts::reports::tables::CAMERA);
         let mut failed: HashSet<String> = HashSet::new();
         let mut accepted_ids: HashMap<(PathBuf, String), Vec<String>> = HashMap::new();
         for file in pending {

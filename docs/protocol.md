@@ -39,3 +39,5 @@ its default flow). Anything else is a new major.
 The SDK holds the contracts every app on the mesh speaks: `frame`, `lifecycle`, `records` (the
 frame's interface), `mesh`, `model`, `service`, `frontier`, `graph`, `reports`, `sandbox`. An app's own
 contracts live in the app and re-export these.
+
+The `reports` contract accepts five-minute `camera` summaries. They group frame counts, quality changes, payload bytes and observed stream time by direction, resolution, codec, limiting factor and link. Target bitrate, latency and loss carry their denominators. The sender envelope identifies the computer. Samples, call identities and media stay with the app. A collector on the previous standard can still accept the other tables.

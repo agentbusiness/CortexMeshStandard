@@ -7,6 +7,7 @@
 //!   outcome and, for a model's answer, its tokens.
 //! - **models**: the model calls the process makes, summed per five-minute window by model, tag,
 //!   computer and outcome: their tokens (in, cached, out, reasoning) and their times.
+//! - **camera**: apps with camera measurements hand over profile and frame summaries for the window.
 //!
 //! Every process collects; once per window ([`SUMMARY_MS`], a panic at once) it hands what it
 //! collected to the app's `stats` plugin (`stats.record`), which alone writes the Parquet day

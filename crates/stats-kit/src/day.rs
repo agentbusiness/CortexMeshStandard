@@ -122,6 +122,9 @@ pub(crate) fn write_days<R: Row>(folder: &Path, records: Vec<R>, at: fn(&R) -> i
         by_day.entry(day_name(at(&record))).or_default().push(record);
     }
     fs::create_dir_all(folder).map_err(|error| format!("{} could not be created: {error}", folder.display()))?;
+    // Two processes can share a deployment folder. Hold the lock through read, merge and rename.
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(folder.join("archive.lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
     for (name, records) in by_day {
         let rows: Vec<serde_json::Value> = records.iter().filter_map(|record| serde_json::to_value(record).ok()).collect();
         let path = folder.join(format!("{name}.parquet"));

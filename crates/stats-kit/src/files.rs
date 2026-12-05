@@ -1,10 +1,11 @@
-//! The day files the `stats` plugin writes (`errors`, `calls`, `models`): `<root>/<table>/<part>/YYYY-MM-DD.parquet`, kept 30 days.
+//! The day files the `stats` plugin writes (`errors`, `calls`, `models`, `camera`): `<root>/<table>/<part>/YYYY-MM-DD.parquet`, kept 30 days.
 
 use crate::calls::CallRecord;
 use crate::day::{Row, write_days};
 use crate::models::ModelRecord;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
+use cortex_protocol::contracts::reports::camera::CameraRecord;
 use cortex_protocol::contracts::reports::{ErrorRecord, RecordParams, tables};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -23,7 +24,8 @@ pub fn store(root: &Path, batch: RecordParams) -> Result<usize, String> {
         tables::ERRORS => write_days(&folder, parse::<ErrorRecord>(batch.rows)?, |r| r.last_at_ms)?,
         tables::CALLS => write_days(&folder, parse::<CallRecord>(batch.rows)?, |r| r.last_at_ms)?,
         tables::MODELS => write_days(&folder, parse::<ModelRecord>(batch.rows)?, |r| r.ended_at_ms)?,
-        other => return Err(format!("no table `{other}`: the tables are {}, {} and {}", tables::ERRORS, tables::CALLS, tables::MODELS)),
+        tables::CAMERA => write_days(&folder, parse::<CameraRecord>(batch.rows)?, |r| r.bucket_ms)?,
+        other => return Err(format!("no table `{other}`: the tables are {}", tables::ALL.join(", "))),
     };
     for (file, day, rows) in written {
         crate::deliver::queue(crate::deliver::Pending { file, table: batch.table.clone(), part: batch.part.clone(), day, rows });
@@ -208,6 +210,33 @@ impl Row for ModelRecord {
             Arc::new(Int64Array::from(rows.iter().map(|r| r.ended_at_ms).collect::<Vec<_>>())),
             Arc::new(Int64Array::from(rows.iter().map(|r| r.bucket_ms).collect::<Vec<_>>())),
             Arc::new(Int64Array::from(rows.iter().map(|r| r.window_ms).collect::<Vec<_>>())),
+        ]
+    }
+}
+
+impl Row for CameraRecord {
+    fn event_id(&self) -> &str {
+        &self.event_id
+    }
+
+    fn schema() -> Schema {
+        Schema::new(vec![
+            Field::new("event_id", DataType::Utf8, false),
+            Field::new("bucket_ms", DataType::Int64, false),
+            Field::new("count", DataType::UInt64, false),
+            Field::new("sample_ms", DataType::UInt64, false),
+            Field::new("payload_bytes", DataType::UInt64, false),
+            Field::new("record_json", DataType::Utf8, false),
+        ])
+    }
+
+    fn columns(rows: &[Self]) -> Vec<ArrayRef> {
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.event_id.as_str()))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.bucket_ms))),
+            Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.totals.count))),
+            Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.totals.sample_ms))),
+            Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.totals.payload_bytes))),
         ]
     }
 }

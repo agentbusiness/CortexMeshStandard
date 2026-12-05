@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0
+
+- The standard reports pipeline accepts five-minute camera quality summaries. An app can hand `camera` rows to its statistics writer. Upgrade the collector to see bitrate, resolution, frame skips and network measurements. Older collectors continue receiving the earlier tables.
+
 ## 1.1.6
 
 - `cortex-protocol` builds on Windows again: a plugin reaches its frame over a named pipe there,

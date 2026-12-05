@@ -6,9 +6,10 @@
 //!   hands its rows to the app's `stats` plugin (`stats.record`), the one that writes Parquet day
 //!   files under the stats folder. The tables are exactly [`tables::ERRORS`] (errors and panics,
 //!   grouped per window by fingerprint, and the call sites that flood the log; warnings are never
-//!   collected), [`tables::CALLS`] (every contract method, summed per hour, [`ROW_BUCKET_MS`]) and
+//!   collected), [`tables::CALLS`] (every contract method, summed per hour, [`ROW_BUCKET_MS`]),
 //!   [`tables::MODELS`] (the model calls made, summed per five-minute window by model, tag and
-//!   computer, so their tokens arrive while the work runs). No app sends a table of its own.
+//!   computer, so their tokens arrive while the work runs) and [`tables::CAMERA`] (camera quality,
+//!   summed per five-minute window by profile). No app sends a table of its own.
 //! - Beside each day file a `<day>.sent.parquet` lists the event ids that a collector accepted.
 //!   A row not in it is undelivered.
 //! - After each hand-over the app's `stats` plugin (in an app without plugins, its mesh) offers the rows just
@@ -20,6 +21,9 @@
 //! - The repository is the one the app declares (`release::DEFAULT_REPO`, `owner/name`); a
 //!   collector matches it exactly against the GitHub repository a person set on a managed
 //!   repository. Nothing is matched by name or pattern.
+
+/// Camera quality summaries and their fixed dimensions.
+pub mod camera;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,8 +69,10 @@ pub mod tables {
     /// The model calls a process made, summed per five-minute bucket: the model, the tag, the
     /// computer that served them, their tokens and times.
     pub const MODELS: &str = "models";
+    /// Camera quality counters, summed by profile in a five-minute window.
+    pub const CAMERA: &str = "camera";
     /// Every table, the only ones a collector accepts.
-    pub const ALL: [&str; 3] = [ERRORS, CALLS, MODELS];
+    pub const ALL: [&str; 4] = [ERRORS, CALLS, MODELS, CAMERA];
 }
 
 /// Who sends: the app, as it declares itself, and the computer it runs on.
