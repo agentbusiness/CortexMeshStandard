@@ -9,10 +9,9 @@ use crate::pairing::JoinerRecord;
 use crate::store::{self, Write};
 use cortex_local::apps::LocalApp;
 use cortex_protocol::contracts::mesh::{
-    AllowParams, CallParams, CapacityParams, Card, Changed, ClaimParams, FileSendParams, GuestKeyParams, GuestsResult, ImagePushParams, LendParams, Member, MemberParams, MembersResult, MeshStatus,
-    NameParams, NodeParams, PairCode, PairJoinParams, Peer, PeersResult, PlaceParams, ShareListParams, SharesResult, methods, topics,
+    AllowParams, CallParams, Card, Changed, ClaimParams, FileSendParams, GuestKeyParams, GuestsResult, ImagePushParams, LendParams, Member, MemberParams, MembersResult, MeshStatus, NameParams,
+    NodeParams, PairCode, PairJoinParams, Peer, PeersResult, PlaceEndParams, ShareListParams, SharesResult, methods, topics,
 };
-use cortex_protocol::contracts::model::ModelInfo;
 use cortex_protocol::contracts::now_ms;
 use cortex_protocol::{RpcError, codes, parse_params, to_value};
 use iroh::Endpoint;
@@ -41,9 +40,7 @@ pub const PROVIDES: &[&str] = &[
     methods::CALL,
     methods::NAME,
     methods::LEND,
-    methods::PLACE,
     methods::PLACE_END,
-    methods::CAPACITY,
     methods::PROJECTS,
     methods::LINK,
     methods::CLAIM,
@@ -1193,19 +1190,11 @@ impl Mesh {
                 let params: cortex_protocol::contracts::mesh::ServiceCallParams = parse_params(params)?;
                 self.service_call(params, items, cancel).await
             }
-            methods::PLACE => {
-                let params: PlaceParams = parse_params(params)?;
-                to_value(&self.place(params, cancel).await?)
-            }
             methods::PLACE_END => {
-                let params: PlaceParams = parse_params(params)?;
+                let params: PlaceEndParams = parse_params(params)?;
                 self.claims_end(&params.session_id).await;
                 self.place_end(&params.session_id).await;
                 Ok(json!({}))
-            }
-            methods::CAPACITY => {
-                let params: CapacityParams = parse_params(params)?;
-                to_value(&self.capacity(params).await)
             }
             methods::PROJECTS => to_value(&self.projects().await),
             methods::CLAIM => {
@@ -1310,59 +1299,6 @@ impl Mesh {
         let name = self.member(node).map(|member| member.name).unwrap_or_default();
         lock(&self.log).append(&self.me, "addrs", node, &name, addrs);
         self.save_log();
-    }
-
-    /// Automatic placement of the model: when this
-    /// node has no model plugin installed and a reachable member lends one with a free slot, that
-    /// member's model serves here; when the member goes away, the borrow stops. The best model with a free slot is taken: the strongest (the
-    /// larger weights), then the nearest, then the fastest. Nothing to configure.
-    /// (A node with a model of its own places single sessions instead: `place.rs`.)
-    pub async fn auto_place(self: &std::sync::Arc<Self>) {
-        if self.ctx.get().is_none() {
-            return;
-        }
-        let borrowed = lock(&self.borrows).get(cortex_protocol::contracts::model::CATEGORY).map(|borrow| borrow.node.clone());
-        if let Some(node) = &borrowed {
-            // A borrowed model whose lender is gone: back to this node's own.
-            if self.connection(node).is_none() {
-                tracing::info!(node = %&node[..node.len().min(10)], "the lender of the model is not reachable; this node's own model serves again");
-                self.stop_borrow(cortex_protocol::contracts::model::CATEGORY);
-            }
-            return;
-        }
-        // Only a node without a model plugin of its own borrows one as a whole; a node with one
-        // keeps it, even while it downloads or loads, and sends single sessions to free members
-        // (`place.rs`).
-        let own_model = self.has_own(cortex_protocol::contracts::model::CATEGORY).await;
-        if own_model {
-            return;
-        }
-        let cards = lock(&self.cards).clone();
-        let mut candidates = Vec::new();
-        // The borrowed model serves every call here: the app's declared tag is what it does.
-        for mut candidate in self.candidates(None, &self.config.default_tag) {
-            let Some(node) = candidate.node.clone() else { continue };
-            let free = cards.get(&node).and_then(|card| card.models.iter().find(|model| model.plugin == candidate.plugin)).is_some_and(|model| model.slots > model.slots_busy);
-            // Only a model its card shows free is asked how big it is.
-            if !free {
-                continue;
-            }
-            let info = self
-                .call_member(&node, cortex_protocol::contracts::model::methods::INFO, crate::card::for_model(&candidate.plugin), None, CancellationToken::new())
-                .await
-                .ok()
-                .and_then(|value| serde_json::from_value::<ModelInfo>(value).ok());
-            if let (true, Some(info)) = (free, info) {
-                candidate.weights = info.file_bytes;
-                candidates.push(candidate);
-            }
-        }
-        candidates.sort_by(crate::place::best_first);
-        let Some((node, plugin)) = candidates.into_iter().next().and_then(|candidate| candidate.node.map(|node| (node, candidate.plugin))) else { return };
-        match self.start_borrow(cortex_protocol::contracts::model::CATEGORY, &node, &plugin).await {
-            Ok(_) => tracing::info!(node = %&node[..node.len().min(10)], "no model of its own here: a member's model serves"),
-            Err(error) => tracing::debug!(%error, "could not borrow a member's model"),
-        }
     }
 }
 

@@ -44,18 +44,9 @@ pub mod methods {
     pub const CALL: &str = "mesh.call";
     /// [`super::NameParams`] -> `{}`: this node's name as the others see it.
     pub const NAME: &str = "mesh.name";
-    /// [`super::PlaceParams`] -> [`super::Placement`]: a session's model calls go to a joined
-    /// computer with a free model of the same family and tag, when there is one; else they stay
-    /// here.
-    /// Automatic: the agents plugin asks for every agent it starts, the chat flow for a session
-    /// whose turn starts while this computer's model is busy.
-    pub const PLACE: &str = "mesh.place";
-    /// [`super::PlaceParams`] -> `{}`: the session's model calls stay here again (its run ended).
+    /// [`super::PlaceEndParams`] -> `{}`: the session's run is over: what its claims hold is given
+    /// back, its place in the claims' line goes, and its model calls stay here again.
     pub const PLACE_END: &str = "mesh.place.end";
-    /// [`super::CapacityParams`] -> [`super::Capacity`]: how many joined computers could take a
-    /// session's model calls now (a free model of this computer's family and the tag). The chat
-    /// flow tells its planner the number, nothing more.
-    pub const CAPACITY: &str = "mesh.capacity";
     /// `{}` -> [`super::ProjectsResult`]: every project of the network, this computer's and every
     /// member's, with its description and computer. A project is worked on at its own computer.
     pub const PROJECTS: &str = "mesh.projects";
@@ -64,10 +55,12 @@ pub mod methods {
     /// window talks to the computer of the project it shows through it.
     pub const LINK: &str = "mesh.link";
     /// [`super::ClaimParams`] -> [`super::Placement`]: a resource of the network for one use by a
-    /// session (`kind: model`: one model call, on a model tagged for the request's `tag`). The best
-    /// free one is taken; when none is free the
-    /// claim waits, and a freed resource goes to the oldest waiting run (a run's age is its first
-    /// claim, kept until `mesh.place.end`). The frame then routes the session's calls there.
+    /// session (`kind: model`: one model call, on a model tagged for the request's `tag`, whatever
+    /// its family). The computers that serve the tag are asked for one slot, the nearest first,
+    /// and each one decides for its own model: it grants while it has a slot free, as many slots
+    /// as it has, to any number of sessions from any computer. When none grants now the claim
+    /// waits at every model it could use and the first grant wins. The frame then routes the
+    /// session's calls there.
     pub const CLAIM: &str = "mesh.claim";
     /// [`super::ClaimParams`] -> `{}`: the use is over; the resource is free for the next run.
     pub const RELEASE: &str = "mesh.release";
@@ -895,19 +888,10 @@ pub struct Changed {
     pub what: String,
 }
 
+/// [`methods::PLACE_END`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub struct PlaceParams {
+pub struct PlaceEndParams {
     pub session_id: String,
-    /// The work the session is for: only a model with this tag takes it.
-    #[serde(default)]
-    pub tag: String,
-    /// Wait until a model is free (a person's turn); false: answer at once (an agent takes what
-    /// is free now, else it stays queued here).
-    #[serde(default)]
-    pub wait: bool,
-    /// Only a member's model counts (this computer's agent queue is full).
-    #[serde(default)]
-    pub remote_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -961,21 +945,6 @@ impl ClaimParams {
     pub fn accepted(&self) -> Vec<String> {
         if self.tags.is_empty() { vec![self.tag.clone()] } else { self.tags.clone() }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub struct CapacityParams {
-    /// The work the sessions would be for: only models with this tag count.
-    #[serde(default)]
-    pub tag: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub struct Capacity {
-    /// Members with a free model of this computer's family and the tag, reachable now.
-    pub free: u32,
-    #[serde(default)]
-    pub names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

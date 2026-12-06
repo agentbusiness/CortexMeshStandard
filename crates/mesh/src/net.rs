@@ -561,7 +561,6 @@ impl Mesh {
                 mesh.dial_all().await;
                 mesh.sync_machine().await;
                 mesh.hand_over().await;
-                mesh.auto_place().await;
                 mesh.keep_gateway().await;
                 mesh.auto_join().await;
             }

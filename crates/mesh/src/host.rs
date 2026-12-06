@@ -42,8 +42,8 @@ pub struct Route {
     pub plugin: String,
     /// The methods the member's plugin serves.
     pub provides: Vec<String>,
-    /// Empty: the whole category; `sessions`: only routed sessions; `handover`: the whole category,
-    /// with this app's own plugin of it stopped while the route stands.
+    /// `sessions`: only the claimed sessions routed to it; `handover`: the whole category, with this
+    /// app's own plugin of it stopped while the route stands.
     pub scope: String,
     /// The member's events of the category are published here too.
     pub events: bool,

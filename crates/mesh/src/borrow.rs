@@ -1,13 +1,11 @@
 //! Borrowing: a member's model serves here. The app routes the category to the member while the
 //! route stands ([`crate::Host::route`]; with a frame, [`crate::frame`]). Two shapes:
 //!
-//! - a whole category (`start_borrow`): this node has no model plugin installed, so a member's
-//!   serves every session here (a node's own model is never set aside);
-//! - one session (`place.rs`): the client says hello with scope `sessions`, and only the sessions
-//!   the frame routes to it (`frame.route.set`) reach the member; this node's own model keeps
-//!   serving everything else.
+//! - one claimed session (`place.rs`): the client says hello with scope `sessions`, and only the
+//!   sessions the frame routes to it (`frame.route.set`) reach the member; this node's own model
+//!   keeps serving everything else.
 //!
-//! A third shape is the handover ([`crate::handover`], `hand_over` below): the client says hello
+//! The other shape is the handover ([`crate::handover`], `hand_over` below): the client says hello
 //! with scope `handover`, the frame stops this node's model plugin while the client is connected,
 //! and the app that serves its tags first serves the category.
 //!
@@ -45,32 +43,6 @@ impl Borrow {
 }
 
 impl Mesh {
-    /// Start serving `category` here from the member `node`'s model `plugin` (its card's name for
-    /// it; empty for a category that is not a model), for every session.
-    pub async fn start_borrow(self: &Arc<Self>, category: &str, node: &str, plugin: &str) -> Result<Vec<String>, RpcError> {
-        let member = self.member(node).ok_or_else(|| RpcError::not_found("no such member"))?;
-        if category != cortex_protocol::contracts::model::CATEGORY {
-            return Err(RpcError::new(codes::CONTRACT_VIOLATION, format!("`{category}` is not something members lend")));
-        }
-        let provides = self.member_provides(node, category).await?;
-        if provides.is_empty() {
-            return Err(RpcError::new(codes::UNAVAILABLE, format!("{} has no plugin serving `{category}` now", member.name)));
-        }
-        self.stop_borrow(category);
-        // Every machine runs its own model: a whole category is borrowed only where no plugin of
-        // it is installed (the frame lets a client take a category over only then).
-        if self.has_own(category).await {
-            return Err(RpcError::new(codes::UNAVAILABLE, format!("this machine has its own `{category}` plugin; single sessions go to members instead")));
-        }
-        let category_owned = category.to_owned();
-        let mesh = self.clone();
-        let client = self.serve_from(node, plugin, provides.clone(), "", true, Box::new(move || mesh.borrow_ended(&category_owned))).await?;
-        let borrow = Borrow { category: category.to_owned(), node: node.to_owned(), plugin: String::new(), handover: false, provides: provides.clone(), stop: client.stop };
-        lock(&self.borrows).insert(category.to_owned(), borrow);
-        self.notify("serving");
-        Ok(provides)
-    }
-
     /// The methods a member's plugin of `category` serves now.
     pub async fn member_provides(&self, node: &str, category: &str) -> Result<Vec<String>, RpcError> {
         let answer = self.call_member(node, "mesh.provides", json!({"category": category}), None, CancellationToken::new()).await?;
@@ -79,8 +51,8 @@ impl Mesh {
 
     /// Serve the model here from the member `node`, whose calls name the member's model `plugin`
     /// (when not empty: a member may lend several), through the app ([`crate::Host::route`]).
-    /// `scope`: empty takes the model over, [`SESSIONS`] serves only routed sessions,
-    /// [`HANDOVER`] stops this app's own model meanwhile. `events`: the member's model events are
+    /// `scope`: [`SESSIONS`] serves only routed sessions, [`HANDOVER`] stops this app's own model
+    /// meanwhile. `events`: the member's model events are
     /// published here too. `ended` runs when the route ends.
     pub(crate) async fn serve_from(self: &Arc<Self>, node: &str, plugin: &str, provides: Vec<String>, scope: &str, events: bool, ended: Box<dyn FnOnce() + Send>) -> Result<Client, RpcError> {
         let ctx = self.ctx()?;
@@ -90,12 +62,6 @@ impl Mesh {
             Some(opening) => opening.await,
             None => Err(RpcError::new(codes::UNAVAILABLE, "this app does not serve a member's model in its own place")),
         }
-    }
-
-    /// Whether a plugin of `category` is installed here itself (whatever its state).
-    pub async fn has_own(&self, category: &str) -> bool {
-        let Some(ctx) = self.ctx.get() else { return false };
-        crate::card::plugins(ctx).await.iter().any(|plugin| plugin.category == category && crate::card::own(plugin))
     }
 
     /// Stop serving `category` from a member; the frame's own plugin serves it again.
@@ -186,15 +152,6 @@ impl Mesh {
             borrows.remove(model::CATEGORY);
             drop(borrows);
             self.forget_card();
-            self.notify("serving");
-        }
-    }
-
-    fn borrow_ended(&self, category: &str) {
-        let mut borrows = lock(&self.borrows);
-        if borrows.contains_key(category) {
-            borrows.remove(category);
-            drop(borrows);
             self.notify("serving");
         }
     }

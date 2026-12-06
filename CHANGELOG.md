@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.0
+
+- Claims are the one way a model call finds a model. `mesh.place` and `mesh.capacity` are gone,
+  with `PlaceParams`, `CapacityParams` and `Capacity`. They picked a member from its card (only an
+  idle one, one session per member) without asking it. An app claims each model call
+  (`mesh.claim`), and the computer that owns the model decides: it grants as many slots as its
+  model declares, to any number of sessions from any computer.
+- A computer with no model plugin of its own no longer takes a member's whole model over. Its
+  model calls claim like every other computer's.
+- A claim takes every model with one of its tags, whatever its family. Before, a claim of one tag
+  passed by models whose family differed from this computer's.
+- `mesh.place.end {session_id}` (`PlaceEndParams`) stays: a run's end gives back what its claims
+  hold and its calls stay on this computer again.
+- What an app must do: stop calling `mesh.place` and `mesh.capacity` and remove them from its
+  mesh plugin's command list. Peers talk to each other as before: the contract stays `mesh@1`,
+  since the methods that went are called only by an app on its own mesh plugin, never between
+  computers.
+
 ## 1.2.1
 
 - Claims, placement and borrowing put this computer first in every case: a free model here (the

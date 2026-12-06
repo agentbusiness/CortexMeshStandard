@@ -1,4 +1,4 @@
-# Claims, lending and placement
+# Claims and lending
 
 ## Tags
 
@@ -9,11 +9,17 @@ tags) is read as the receiving app's declared default tag, in one place.
 
 ## Claims
 
-Every model call claims the best free model in the network tagged for its work (`mesh.claim`) and
-gives it back when the call ends (`mesh.release`), so a run holds no model between calls.
+Claims are the one way a model call finds a model. Every model call asks for one slot of a model
+tagged for its work (`mesh.claim`) and gives it back when the call ends (`mesh.release`), so a run
+holds no model between calls. When the run is over, `mesh.place.end` gives back what it still
+holds and its calls stay on this computer again.
 
-- Each computer decides who uses its own model next: one call per slot, and a freed slot goes to
-  the call that has waited longest. A person's call waits only for another person's.
+- The computer that owns a model decides who uses it: it grants a slot while it has one free, as
+  many as its model declares (`slots`), to any number of sessions from any computer. A computer
+  that runs 100 slots can serve 8 calls of one other computer at once. A freed slot goes to the
+  call that has waited longest; a person's call waits only for another person's.
+- Every model with one of the claim's tags counts. A model's family is never a reason to pass it
+  by.
 - A claim that finds nothing free waits at every model it could use; the first grant wins.
 - A model the claim's tags allow that another app on this computer already has loaded is used
   before this app loads its own.
@@ -23,16 +29,11 @@ gives it back when the call ends (`mesh.release`), so a run holds no model betwe
 - Slots share one context pool: a call holds the tokens it states; one too big for what is free
   waits, and the calls behind it wait behind it.
 - `mesh.reserve` keeps part of this computer's model for a session that leads others' work.
+- Once a member grants a slot, the frame routes that session's model calls to it (`place.rs`)
+  until its next claim lands elsewhere or `mesh.place.end`.
 
 ## Lending
 
 A member may call here only what is lent: the `model` category, and the methods the app declares
 it lends (its config), and the services its plugins share. `mesh.lend` switches lending off for
 this computer; `mesh.allow` switches a member's work here off or on.
-
-## Placement
-
-`mesh.place` decides once where a session's model calls run: the nearest free model of the
-session's tag (this computer, the local network, remote members), then among equally near ones
-the strongest, then the faster one. The frame routes the session's calls there until
-`mesh.place.end`.

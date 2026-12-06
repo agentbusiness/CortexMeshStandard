@@ -11,8 +11,8 @@
 //! minutes and never ran). A claim that finds nothing free waits at every model it could use
 //! (here, and `mesh.model.claim` on each member); the first grant wins, the others are withdrawn.
 //! A claim may list several tags, best first (`mesh.claim {tags: ["<tag>", "<other tag>"]}`): a model
-//! with an earlier tag wins before the other rules, and a claim with several tags takes models of
-//! any family. Every app's model is its own option: the apps on one computer each lend theirs. A
+//! with an earlier tag wins before the other rules. The tag alone says what a model is for: a
+//! model's family is never a reason to pass it by. Every app's model is its own option: the apps on one computer each lend theirs. A
 //! model of the claim's tags that another app on this computer has in memory already is used before
 //! this app loads its own (`SlotsResult::loaded`, the card's `loaded`): a model is not loaded twice
 //! on one computer for the same work, and an app that can do its work with either tag uses what is
@@ -355,7 +355,6 @@ impl Mesh {
         // The best of the claim's tags a model has: (position, tag).
         let ranked = |own: &[String]| tags.iter().enumerate().find(|(_, tag)| own.contains(tag)).map(|(rank, tag)| (rank, tag.clone()));
         let mut options = Vec::new();
-        let mut family = None;
         // This app's own models while they are not in memory: options only when no other app on
         // this computer has a model of the claim's tags loaded already.
         let mut own_cold: Vec<ModelOption> = Vec::new();
@@ -376,11 +375,6 @@ impl Mesh {
                 let loaded = slots.is_some_and(|slots| slots.loaded);
                 lock(&self.claims.weights).insert(info.model_id.clone(), info.file_bytes);
                 let window = if info.ctx_native == 0 { info.ctx_total } else { info.ctx_total.min(info.ctx_native) };
-                // A claim of one tag stays within the family of this computer's model for it; one
-                // of several takes any.
-                if tags.len() == 1 && family.is_none() {
-                    family = Some(info.family.clone());
-                }
                 let own = ModelOption { node: String::new(), plugin, tag, rank, name: self.name(), model_id: info.model_id.clone(), tier: 0, weights: info.file_bytes, tok_s, window };
                 if loaded {
                     options.push(own);
@@ -397,9 +391,6 @@ impl Mesh {
             let Some(card) = cards.get(&member.node) else { continue };
             let tier = self.tier_of(member.local, card, connection);
             for model in &card.models {
-                if family.as_deref().is_some_and(|family| !family.is_empty() && model.family != family) {
-                    continue;
-                }
                 let Some((rank, tag)) = ranked(&model.tags) else { continue };
                 let weights = self.weights_of(&member.node, &model.plugin, &model.model_id).await;
                 if member.local && model.loaded {
