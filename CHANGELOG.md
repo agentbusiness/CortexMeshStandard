@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.1
+
+- The Keychain on macOS is always the login Keychain of the account the app runs as, found from
+  the account database, never from `HOME`. An app started with another `HOME` sent `security` to
+  a folder with no Keychain, and macOS asked "Keychain Not Found" for every mesh key it read or
+  kept. Nothing changes on the wire or in where keys are kept; an app takes this version as it is.
+
 ## 2.0.0
 
 - Claims are the one way a model call finds a model. `mesh.place` and `mesh.capacity` are gone,

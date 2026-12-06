@@ -29,6 +29,10 @@ sysinfo.workspace = true
 # Container images sent to a member as their `docker save` entries (`src/images.rs`).
 tar.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The account's own home folder, for the login Keychain (`keychain.rs`).
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 # Whether the computer is on mains power (`card.rs`).
 windows-sys = { workspace = true, features = ["Win32_System_Power"] }
