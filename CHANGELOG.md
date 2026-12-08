@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.1
+
+- A member that takes a stream and never answers no longer holds this computer up. Handing it the
+  card (`mesh.card.push`) or the membership log (`mesh.log.push`) now waits at most 10 seconds;
+  the card is sent again on the next look, the log with the next push. Before, `Mesh::dial` did
+  not return while such a member stayed silent, and the card round stopped for every other member.
+  Seen: an app that asked its members for a key at start never finished starting.
+- Nothing changes on the wire; an app takes this version as it is.
+
 ## 2.1.0
 
 - **Chat with an agent another app hosts** (`contracts::chat`, feature `chat`, in `mesh`): the

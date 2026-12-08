@@ -66,6 +66,10 @@ const CARD_STEP: Duration = Duration::from_secs(3);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a member has to take a new stream (a request): milliseconds on a live connection.
 const OPEN_STREAM: Duration = Duration::from_secs(5);
+/// How long a member has to take this computer's card or the log it is handed. A member that
+/// took the stream and never answered held every push after it: a dial never returned, and the
+/// card round stopped for every other member.
+const PUSH_ANSWER: Duration = Duration::from_secs(10);
 /// Streams a member may hold open at once on one connection, each way (a forwarded app's module
 /// requests; a forwarder's video, one stream per sender).
 const MAX_STREAMS: u32 = 1024;
@@ -725,21 +729,23 @@ impl Mesh {
         self.send_card(node, card, fingerprint).await;
     }
 
-    /// One card to one member, remembered as its own once the member took it (a card that did
-    /// not arrive is sent again on the next look).
+    /// One card to one member, remembered as its own once the member took it within
+    /// [`PUSH_ANSWER`] (a card that did not arrive is sent again on the next look).
     async fn send_card(&self, node: &str, card: Card, fingerprint: String) {
-        let sent = self.call_member(node, "mesh.card.push", serde_json::to_value(card).unwrap_or(Value::Null), None, CancellationToken::new()).await;
+        let sent = tokio::time::timeout(PUSH_ANSWER, self.call_member(node, "mesh.card.push", serde_json::to_value(card).unwrap_or(Value::Null), None, CancellationToken::new())).await;
         let mut sent_cards = crate::service::lock(&self.sent_cards);
-        if sent.is_ok() {
+        if matches!(sent, Ok(Ok(_))) {
             sent_cards.insert(node.to_owned(), fingerprint);
         } else {
             sent_cards.remove(node);
         }
     }
 
+    /// The membership log to one member, given [`PUSH_ANSWER`] to take it; one that does not gets
+    /// it again with the next push.
     pub async fn push_log_to(&self, node: &str) {
         let entries = self.log_entries();
-        let _ = self.call_member(node, "mesh.log.push", json!({"entries": entries}), None, CancellationToken::new()).await;
+        let _ = tokio::time::timeout(PUSH_ANSWER, self.call_member(node, "mesh.log.push", json!({"entries": entries}), None, CancellationToken::new())).await;
     }
 
     pub async fn push_log(&self) {

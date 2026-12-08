@@ -16,3 +16,7 @@ plugins and the app report (`mesh::Card`).
 | `plugins`, `projects`, `languages` | what the app runs and works on |
 
 An app adds what only it knows through the mesh host's card hook; the SDK fills the rest.
+
+A member has 10 seconds to take a card, or the membership log, handed to it. One that does not
+is sent it again on the next look; a dial, the card round and the other members never wait on it
+longer.
