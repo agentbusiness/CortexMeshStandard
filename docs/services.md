@@ -11,3 +11,29 @@ each with a verb (`read`, `list`, `get`, `edit`, `run`) and an audience (`apps` 
 - `cortex-service-kit` is the caller's side: find the provider, `run` or `read`, and the text a
   model reads from the answer.
 - Events of shared services reach the apps that call them through `mesh.events`.
+
+## Chat with an agent (`chat.agent`, `chat.person`)
+
+An app that hosts an agent shares `chat.agent` (audience `apps`); an app that shows a person's
+chats shares `chat.person`. The contract is `cortex_protocol::contracts::chat`.
+
+- **Asking.** `chat.agent.message.send` takes an `Ask` (`agent`, `conversation` = `person:<email>`
+  or `room:<id>`, `message`, `text`, and for a room `room` and `context`). The answer streams as
+  `TurnItem`s: `accepted` (the node that holds the turn), then any of `status`, `delta`, `reply`,
+  `draft`, `answer`, and last `done` or `failed`. A Cancel frame stops the turn.
+- **Once.** A turn is keyed by `(conversation, message)`. The same key asked again, on the same
+  node or another that hosts the same agent, follows the turn that runs (`accepted` names its
+  node) or replays the one that ended; it never starts a second. `chat.agent.turn.read {after}`
+  reads a turn from an offset after a broken stream.
+- **Filling in.** `chat.agent.conversation.read {after}` gives a conversation's turns after a
+  moment, so every computer that shows a person's chat shows all of it.
+- **Filing.** `chat.agent.draft.send` files a draft the agent proposed, as the person who
+  confirmed it.
+- **Later.** `chat.agent` hosts write to a person with `chat.person.message.send` (idempotent by
+  `key`) on a computer that is a home of that person.
+- **The person.** A call made for a person carries `person_proof`. The serving mesh checks the
+  pass against the connection it came on and stamps `caller.person` and `caller.person_key`; the
+  app pins the first key it sees for an email and believes a new one only through a `KeyChain`
+  (`cortex_mesh::person::chain_leads`) or its own person's word.
+- **Rooms.** The answering node seals the agent's words (`Mesh::seal_reply`); any member checks the
+  seal (`person::seal_stands`) before showing a message as the agent's.

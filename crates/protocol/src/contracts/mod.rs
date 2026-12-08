@@ -1,6 +1,6 @@
 //! The contracts every app on the mesh speaks: the frame's interface (`frame`, `lifecycle`,
-//! `records`) and the mesh's (`mesh`, `model`, `service`, `frontier`, `graph`, `reports`,
-//! `sandbox`).
+//! `records`) and the mesh's (`mesh`, `model`, `service`, `chat`, `frontier`, `graph`,
+//! `reports`, `sandbox`).
 //!
 //! A contract is `<category>@<major>`. Contracts evolve additively within a major version: new
 //! optional fields (with `#[serde(default)]`) and new methods only. Renaming or removing anything
@@ -10,6 +10,8 @@ pub mod frame;
 pub mod lifecycle;
 pub mod records;
 
+#[cfg(feature = "chat")]
+pub mod chat;
 #[cfg(feature = "frontier")]
 pub mod frontier;
 #[cfg(feature = "graph")]

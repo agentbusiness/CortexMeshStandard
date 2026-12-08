@@ -301,6 +301,17 @@ pub struct Caller {
     /// person | agent, as the caller says.
     #[serde(default)]
     pub by: String,
+    /// The person the call is made for, stamped by the serving mesh only when the call carried a
+    /// `person_proof` (`chat::PersonProof`) that stands: signed by `person_key`, made on the
+    /// asking computer for this one, not ended. Whether `person_key` is that person's is for the
+    /// serving app to decide (it pins the first key it sees for an email).
+    #[cfg(feature = "chat")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<crate::contracts::chat::PersonRef>,
+    /// The key that signed the pass, hexadecimal; empty without `person`.
+    #[cfg(feature = "chat")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person_key: String,
 }
 
 /// Options every `run` method takes besides its own.

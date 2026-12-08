@@ -1,5 +1,44 @@
 # Changelog
 
+## 2.1.0
+
+- **Chat with an agent another app hosts** (`contracts::chat`, feature `chat`, in `mesh`): the
+  `chat.agent` service (`list`, `message.send` streamed as `TurnItem`s, `turn.read`,
+  `conversation.read`, `draft.send`) and the `chat.person` service (`message.send`, an agent
+  writing to a person, idempotent by `key`). A turn is keyed by `(conversation, message)`: asking
+  the same key again follows or replays the turn, it never starts a second one.
+- **The person a call is made for.** A call may carry `person_proof` (`PersonProof`: a
+  `PersonPass` signed with the person's key for exactly this pair of computers, and that key). The
+  serving mesh checks it (`cortex_mesh::person::proof_stands`) and stamps `caller.person` and
+  `caller.person_key`; a caller's own word about a person is never stamped. The serving app decides
+  which key it believes for an email (pin the first, follow a `KeyChain`, `chain_leads`).
+- **An agent's words in a room are sealed** by the node that answered (`Mesh::seal_reply`,
+  checked with `person::seal_stands`).
+- **People in reports.** `Sender::person` (who is signed in on the sending app) and
+  `ErrorRecord::people` (everyone signed in when it failed in the window, merged like `count`),
+  from `cortex_stats_kit::people::set`, which the app calls when someone signs in or out. A new
+  table, `feedback` (`FeedbackRecord`): a person's own bug, idea or question.
+- **A moment instead of words.** `Ask::moment` (empty: a message): `call_started`
+  (`MOMENT_CALL_STARTED`) when a person joins a voice call with the agent, which the agent answers
+  with a greeting of its own, never stored as the person's words. An app that hosts an agent and
+  reads no moment answers such an Ask as an empty message: read `moment` before `text`.
+- **Who is asking, in more detail.** `Ask::about` (what the asking app knows about the person,
+  plain text for a model) and `Ask::time_zone` (their IANA time zone), both empty when unknown.
+- An app that builds `Caller` with a struct literal adds `..Default::default()`.
+
+## 2.0.2
+
+- A computer that lacks a member's card no longer refuses that member's calls of a service for
+  peers forever. Before it refuses one, it reads the member's card from it (`mesh.card`) once and
+  checks again. Seen: two computers refused every call of the people, wipe and deletion services
+  from one computer, every round.
+- A card that cannot be read (`mesh.card.push`) is answered with an error instead of `{}`, so the
+  sender sends it again instead of believing it arrived.
+- A plugin that does not say what it shares in time, or fails to, is asked again on the next card
+  instead of being kept as sharing nothing until it restarts. A plugin that answers
+  `unknown_method` still shares nothing.
+- Nothing changes on the wire; an app takes this version as it is.
+
 ## 2.0.1
 
 - The Keychain on macOS is always the login Keychain of the account the app runs as, found from

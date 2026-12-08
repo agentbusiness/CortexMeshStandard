@@ -305,7 +305,7 @@ impl Mesh {
             params = json!({});
         }
         let caller =
-            Caller { app: svc::GUEST_APP.to_owned(), node: format!("guest:{}", &key[..key.len().min(12)]), name: "Guest".to_owned(), local: false, session_id: String::new(), by: "person".to_owned() };
+            Caller { app: svc::GUEST_APP.to_owned(), node: format!("guest:{}", &key[..key.len().min(12)]), name: "Guest".to_owned(), local: false, session_id: String::new(), by: "person".to_owned(), ..Caller::default() };
         params["caller"] = serde_json::to_value(caller).unwrap_or(Value::Null);
         self.ctx()?.call(method, params).await
     }

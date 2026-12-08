@@ -17,7 +17,7 @@
 
 use crate::host::Ctx;
 use crate::service::{Mesh, lock};
-use cortex_protocol::contracts::mesh::{OfferedService, ServiceCallParams, ServiceCard, ServicesResult};
+use cortex_protocol::contracts::mesh::{Card, OfferedService, ServiceCallParams, ServiceCard, ServicesResult};
 use cortex_protocol::contracts::service::{self as svc, Access, Audience, Caller, Share, ShareList};
 use cortex_protocol::{RpcError, codes};
 use serde_json::{Value, json};
@@ -63,13 +63,17 @@ impl Mesh {
         for (key, category) in plugins {
             seen.insert(key.clone());
             let known = lock(&self.services.declared).get(&key).cloned();
+            // A plugin that did not answer in time is asked again on the next card, not kept as
+            // sharing nothing for as long as it runs.
             let shares = match known {
                 Some(shares) => shares,
-                None => {
-                    let shares = ask_shares(&ctx, &category).await;
-                    lock(&self.services.declared).insert(key, shares.clone());
-                    shares
-                }
+                None => match ask_shares(&ctx, &category).await {
+                    Some(shares) => {
+                        lock(&self.services.declared).insert(key, shares.clone());
+                        shares
+                    }
+                    None => Vec::new(),
+                },
             };
             out.extend(shares);
         }
@@ -101,19 +105,37 @@ impl Mesh {
         if !access.from_anywhere() && !local && !by_share {
             return Err(refuse(format!("`{method}` {}s on this machine only for apps on this machine: work runs where its project is", access.as_str())));
         }
-        let card = lock(&self.cards).get(node).cloned();
-        if share.audience == Audience::Peers && !card.as_ref().is_some_and(|card| card.services.iter().any(|offered| offered.service == service)) {
-            return Err(refuse(format!("`{method}` answers only apps that share `{service}` themselves")));
+        let shares_it = |card: &Option<Card>| card.as_ref().is_some_and(|card| card.services.iter().any(|offered| offered.service == service));
+        let mut card = lock(&self.cards).get(node).cloned();
+        if share.audience == Audience::Peers && !shares_it(&card) {
+            // The member calls a service for peers, so it says it shares it: the card held here
+            // is older than the one it sends now, or never arrived. Its card is read from it
+            // once before the call is refused (seen: two computers refused every call of a
+            // computer whose card they lacked, every round).
+            card = self.card_of_member(node).await.or(card);
+            if !shares_it(&card) {
+                return Err(refuse(format!("`{method}` answers only apps that share `{service}` themselves")));
+            }
         }
         let theirs: Caller = params.get("caller").cloned().and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
-        let caller = Caller {
+        let mut caller = Caller {
             app: card.as_ref().map(|card| card.software.clone()).unwrap_or_default(),
             node: node.to_owned(),
             name: self.member(node).map(|member| member.name).unwrap_or_default(),
             local,
             session_id: theirs.session_id,
             by: theirs.by,
+            person: None,
+            person_key: String::new(),
         };
+        // The person is stamped only from a pass that stands for this very connection; a
+        // caller's own word about a person is dropped with the rest of its `caller`.
+        if let Some(proof) = params.get("person_proof").cloned().and_then(|value| serde_json::from_value::<cortex_protocol::contracts::chat::PersonProof>(value).ok())
+            && let Some(person) = crate::person::proof_stands(&proof, node, &self.me.hex(), cortex_protocol::contracts::now_ms())
+        {
+            caller.person = Some(person);
+            caller.person_key = proof.key;
+        }
         if !params.is_object() {
             params = json!({});
         }
@@ -200,6 +222,15 @@ impl Mesh {
         };
         lock(&self.services.theirs).insert(node.to_owned(), (updated, shares.clone(), retry));
         shares
+    }
+
+    /// A member's card read from it now (`mesh.card`), taken in as if it had pushed it; `None`
+    /// when it does not answer within [`SHARES_ASK`] or its card cannot be read.
+    async fn card_of_member(&self, node: &str) -> Option<Card> {
+        let asked = tokio::time::timeout(SHARES_ASK, self.call_member(node, "mesh.card", json!({}), None, CancellationToken::new())).await;
+        let card: Card = serde_json::from_value(asked.ok()?.ok()?).ok()?;
+        self.card_received(node, card.clone());
+        Some(card)
     }
 
     /// Every service this computer and its members offer, and what a call from here may do there.
@@ -292,16 +323,23 @@ impl Mesh {
     }
 }
 
-/// What one plugin declares; nothing when it shares nothing (`unknown_method`) or does not answer.
-async fn ask_shares(ctx: &Ctx, category: &str) -> Vec<Share> {
+/// What one plugin declares: nothing when it shares nothing (`unknown_method`) or what it said
+/// cannot be read; `None` when it did not answer in time or failed otherwise, so that it is asked
+/// again rather than kept as sharing nothing (seen: a plugin slow at start left its computer's
+/// card without its services, and every member refused that computer's calls of them).
+async fn ask_shares(ctx: &Ctx, category: &str) -> Option<Vec<Share>> {
     let method = format!("{category}.{}", svc::SHARES);
-    let answer = tokio::time::timeout(Duration::from_secs(3), ctx.call(&method, json!({}))).await;
-    let Ok(Ok(value)) = answer else { return Vec::new() };
+    let value = match tokio::time::timeout(Duration::from_secs(3), ctx.call(&method, json!({}))).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) if error.code == codes::UNKNOWN_METHOD => return Some(Vec::new()),
+        _ => return None,
+    };
     let Ok(list) = serde_json::from_value::<ShareList>(value) else {
         tracing::warn!(%method, "the shares a plugin declared could not be read");
-        return Vec::new();
+        return Some(Vec::new());
     };
-    list.shares
+    let shares = list
+        .shares
         .into_iter()
         .filter(|share| share.service.split('.').next() == Some(category))
         .map(|mut share| {
@@ -313,5 +351,6 @@ async fn ask_shares(ctx: &Ctx, category: &str) -> Vec<Share> {
             share
         })
         .filter(|share| !share.methods.is_empty())
-        .collect()
+        .collect();
+    Some(shares)
 }

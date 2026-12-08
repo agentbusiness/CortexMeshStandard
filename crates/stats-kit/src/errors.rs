@@ -75,6 +75,7 @@ pub fn record(entry: Entry) {
         if group.samples.len() < MAX_SAMPLES && !group.samples.contains(&message) {
             group.samples.push(message);
         }
+        crate::people::merge_into(&mut group.people);
         return;
     }
     if table.len() >= MAX_GROUPS {
@@ -104,6 +105,11 @@ pub fn record(entry: Entry) {
             last_at_ms: entry.at_ms,
             version: entry.version.unwrap_or(version),
             node_id: node,
+            people: {
+                let mut people = Vec::new();
+                crate::people::merge_into(&mut people);
+                people
+            },
         },
     );
 }

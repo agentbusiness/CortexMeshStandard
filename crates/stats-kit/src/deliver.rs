@@ -395,6 +395,7 @@ pub fn sender(repo: &str, version: String, card: Card) -> Sender {
             cpu_cores: card.cpu_cores,
             gpu_cores: card.gpu_cores,
         },
+        person: crate::people::now().into_iter().next(),
     }
 }
 

@@ -211,11 +211,18 @@ async fn serve_stream(mesh: Arc<Mesh>, node: String, mut send: SendStream, mut r
     };
     match method.as_str() {
         "mesh.card.push" => {
-            if let Ok(card) = serde_json::from_value::<Card>(params) {
-                mesh.card_received(&node, card);
-                mesh.listen_services(&node);
-            }
-            let message = answer(Ok(json!({})));
+            // A card that cannot be read is refused, never taken in silence: the sender then sends
+            // it again instead of believing it arrived, while this computer, without it, refused
+            // that member's calls of every service for peers.
+            let outcome = match serde_json::from_value::<Card>(params) {
+                Ok(card) => {
+                    mesh.card_received(&node, card);
+                    mesh.listen_services(&node);
+                    Ok(json!({}))
+                }
+                Err(error) => Err(RpcError::invalid_params(format!("the card could not be read: {error}"))),
+            };
+            let message = answer(outcome);
             write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
         }
         "mesh.log.push" => {

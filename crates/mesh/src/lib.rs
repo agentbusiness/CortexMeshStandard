@@ -27,6 +27,7 @@ pub mod machine;
 pub mod members;
 pub mod net;
 pub mod pairing;
+pub mod person;
 pub mod place;
 pub mod projects;
 pub mod service;

@@ -27,6 +27,7 @@ pub mod errors;
 #[cfg(feature = "files")]
 pub mod files;
 pub mod models;
+pub mod people;
 #[cfg(feature = "plugin")]
 pub mod plugin;
 

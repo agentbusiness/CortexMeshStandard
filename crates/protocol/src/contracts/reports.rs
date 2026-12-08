@@ -71,8 +71,10 @@ pub mod tables {
     pub const MODELS: &str = "models";
     /// Camera quality counters, summed by profile in a five-minute window.
     pub const CAMERA: &str = "camera";
+    /// What a person said about the app in it: a bug, an idea or a question ([`super::FeedbackRecord`]).
+    pub const FEEDBACK: &str = "feedback";
     /// Every table, the only ones a collector accepts.
-    pub const ALL: [&str; 4] = [ERRORS, CALLS, MODELS, CAMERA];
+    pub const ALL: [&str; 5] = [ERRORS, CALLS, MODELS, CAMERA, FEEDBACK];
 }
 
 /// Who sends: the app, as it declares itself, and the computer it runs on.
@@ -85,6 +87,10 @@ pub struct Sender {
     /// The app's version.
     pub version: String,
     pub machine: Machine,
+    /// Who is signed in on the sending app, when anyone is: the app sends it whenever it knows.
+    #[cfg(feature = "chat")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<crate::contracts::chat::PersonRef>,
 }
 
 /// The computer, from the sender's mesh card.
@@ -166,6 +172,10 @@ pub struct ErrorRecord {
     /// The version of the part that saw it.
     pub version: String,
     pub node_id: String,
+    /// Everyone signed in on the app when it failed in this window, by email
+    /// (`chat::email_key`); merged like `count`. Empty when nobody was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<String>,
 }
 
 impl ErrorRecord {
@@ -173,4 +183,27 @@ impl ErrorRecord {
     pub fn is_failure(&self) -> bool {
         self.level == "ERROR" || self.level == "PANIC"
     }
+}
+
+/// A person's own word about the app (the `feedback` table), sent as it is written.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct FeedbackRecord {
+    pub schema_version: u32,
+    pub event_id: String,
+    /// bug | idea | question
+    pub kind: String,
+    pub text: String,
+    /// The part of the app it is about, when the app knows (a view, a route).
+    #[serde(default)]
+    pub area: String,
+    /// Who wrote it, by email (`chat::email_key`), and their name.
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    /// Fingerprints of errors the person hit just before, when the app links them.
+    #[serde(default)]
+    pub errors: Vec<String>,
+    pub at_ms: i64,
+    pub version: String,
+    pub node_id: String,
 }
