@@ -29,6 +29,10 @@ chats shares `chat.person`. The contract is `cortex_protocol::contracts::chat`.
   moment, so every computer that shows a person's chat shows all of it.
 - **Filing.** `chat.agent.draft.send` files a draft the agent proposed, as the person who
   confirmed it.
+- **Getting ready.** `chat.agent.ready {agent}` says someone is about to talk to the agent (typing
+  to it, a call with it starting). No turn starts and nothing is answered: the host gets ready, so
+  the message that follows is not held up by a connection to its model. It is cheap and safe to
+  send often; an agent that does not know it refuses it, and the sender ignores the refusal.
 - **Later.** `chat.agent` hosts write to a person with `chat.person.message.send` (idempotent by
   `key`) on a computer that is a home of that person.
 - **The person.** A call made for a person carries `person_proof`. The serving mesh checks the

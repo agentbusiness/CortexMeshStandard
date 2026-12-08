@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0
+
+- `chat.agent.ready {agent}` (`contracts::chat::methods::READY`): someone is about to talk to an
+  agent (typing to it, a call with it starting). The host gets ready without starting a turn, so
+  the message that follows does not wait on a connection to its model. An app that hosts an agent
+  may serve it; an app that shows a person's chat may send it, often, and ignores a refusal from a
+  host on an earlier version. The contract stays the same major: the method is new and optional.
+
 ## 2.1.1
 
 - A member that takes a stream and never answers no longer holds this computer up. Handing it the

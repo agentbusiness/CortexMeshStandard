@@ -42,6 +42,11 @@ pub mod methods {
     /// [`super::DraftSendParams`] -> [`super::DraftSent`]: file a draft the agent made, as the
     /// person who confirmed it.
     pub const DRAFT_SEND: &str = "chat.agent.draft.send";
+    /// `{agent}` -> `{}`: someone is about to talk to the agent (typing to it, a call with it
+    /// starting). Nothing is answered and no turn starts: the host gets ready, so the message
+    /// that follows is answered without waiting on a connection to its model. Cheap and safe to
+    /// send often; an agent that does not know it ignores the refusal.
+    pub const READY: &str = "chat.agent.ready";
     /// [`super::PersonMessage`] -> [`super::PersonMessageSent`].
     pub const PERSON_MESSAGE_SEND: &str = "chat.person.message.send";
 }
