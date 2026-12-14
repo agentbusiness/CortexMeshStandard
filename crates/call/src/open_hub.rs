@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use cortex_mesh::service::lock;
@@ -46,6 +46,7 @@ pub(super) fn open_hub(calls: &Arc<Calls>, room: &str, call: &str) {
         forward_dialing: false,
         route_changed: false,
         large: BTreeMap::new(),
+        unopened: HashSet::new(),
     };
     state.happened(Event::Opened);
     tokio::spawn(run_hub(state, receiver));

@@ -67,6 +67,7 @@ mod forward_down;
 mod forward_keyframe;
 mod forward_members;
 mod forward_room;
+mod forward_unopened;
 mod forward_up;
 mod forward_video;
 mod forwarder_addr;
@@ -83,6 +84,7 @@ mod peer_audio;
 mod peer_control;
 mod peer_down;
 mod peer_key;
+mod peer_key_again;
 mod peer_keyframe;
 mod peer_large;
 mod peer_of;
@@ -170,6 +172,7 @@ use forward_audio::forward_audio;
 use forward_down::forward_down;
 use forward_keyframe::forward_keyframe;
 use forward_members::forward_members;
+use forward_unopened::forward_unopened;
 use forward_up::forward_up;
 use forward_video::forward_video;
 use forwarder_addr::forwarder_addr;
@@ -186,6 +189,7 @@ use peer_audio::peer_audio;
 use peer_control::peer_control;
 use peer_down::peer_down;
 use peer_key::peer_key;
+use peer_key_again::peer_key_again;
 use peer_keyframe::peer_keyframe;
 use peer_large::peer_large;
 use peer_of::peer_of;
@@ -247,7 +251,7 @@ use write_forward_video::write_forward_video;
 use write_line::write_line;
 use write_video::write_video;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -292,6 +296,10 @@ const FORWARD_FROM: usize = 2;
 /// How long the way to a computer must stay the forwarder's before it is switched to it; back to
 /// the direct way is at once.
 const ROUTE_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often, at most, what forwarded media could not be opened without is asked for again
+/// (`forward_unopened`): often enough that a picture comes back within seconds, rarely enough that
+/// a sender that never answers costs a line now and then.
+const ASK_AGAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most forwarded voice that may wait on its way to the forwarder, in bytes of datagrams:
 /// about six packets, as `VOICE_WAITING_MOST` is for a peer (a forwarded packet is longer by its
 /// seal and signature). The forwarder holds each computer to the same.
@@ -421,6 +429,10 @@ enum ControlLine {
     /// opens it and the one its signatures are checked with. Told only here, on the checked
     /// connection between the two computers.
     Key { seal: String, sign: String },
+    /// The writing computer could not open what the reading computer sent it through the
+    /// forwarder: the reading computer tells its keys again (`Key`). A build before it skips the
+    /// line.
+    KeyAgain,
     /// Which of the reading computer's participants the writing computer shows large on any of
     /// its clients now. Their cameras go to it whole; the others' only in their base layer
     /// (`seat_video`). A computer that never says it is sent everything, as a build without this
@@ -624,6 +636,10 @@ enum HubCommand {
         seal: String,
         sign: String,
     },
+    PeerKeyAgain {
+        node: String,
+        generation: u64,
+    },
     /// The connection to the forwarder: the control stream both ways.
     ForwardUp {
         connection: Connection,
@@ -786,6 +802,8 @@ struct Forward {
     /// By this computer's participant.
     videos: HashMap<String, ForwardOut>,
     link: Link,
+    /// When the forwarder was last asked who is in the call (`ForwardLine::MembersAgain`).
+    members_asked: Option<Instant>,
 }
 
 /// Another computer in the call.
@@ -813,6 +831,8 @@ struct PeerState {
     link: Link,
     /// Its keys for forwarded media, once it told them.
     key: Option<PeerKey>,
+    /// When it was last asked to tell them again (`ControlLine::KeyAgain`).
+    key_asked: Option<Instant>,
     /// This computer's voice and video reach it through the forwarder, not directly.
     forwarded: bool,
     /// Which way it should be reached, and since when that has been so.
@@ -876,6 +896,22 @@ struct HubState {
     /// By the seat's participant here: the participants of other computers that client shows
     /// large.
     large: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// The numbers on the forwarder whose media could not be opened here, and why: each is logged
+    /// once in a call.
+    unopened: HashSet<(u16, Unopened)>,
+}
+
+/// Why media that came through the forwarder could not be opened here (`forward_unopened`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Unopened {
+    /// The forwarder's list of who is in the call names nobody under its number.
+    UnknownSlot,
+    /// The computer under its number has no connection with this one.
+    NoPeer,
+    /// That computer has not told its keys on its connection now.
+    NoKey,
+    /// Its keys did not open it, or its signature did not stand under them.
+    NotOpened,
 }
 
 impl HubState {

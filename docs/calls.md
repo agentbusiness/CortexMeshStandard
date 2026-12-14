@@ -92,7 +92,9 @@ the same as before the engine moved into the SDK.
 - The first bidirectional stream is the control stream: lines of JSON, each ending in `\n`,
   tagged by `t`: `hello {room, call, people, proofs, decodes, hub}`, `people {people, proofs,
   decodes}`, `keyframe {email, screen}`, `control {from, to, action}`, `control_state {from, to,
-  state}`, `input {from, to, event}`, `signal {from, data}`, `key {seal, sign}`, `large {people}`.
+  state}`, `input {from, to, event}`, `signal {from, data}`, `key {seal, sign}`, `key_again {}`, `large {people}`.
+  `key_again` asks the reading computer to tell its `key` again: the writing computer got media
+  of it through the forwarder that it could not open.
 - Voice: one datagram `[0x01][place][number u16][opus packet]`.
 - Video: one unidirectional stream per group, headed `[length u16][json {index, config,
   screen}]`, then frames `[length u32][layer][key][timestamp u64][frame]`.
@@ -100,7 +102,8 @@ the same as before the engine moved into the SDK.
 **To the forwarder** (ALPN `<software>/forward/1`, the software being `Config::software`):
 - A control stream of JSON lines: `join {room}` (the call's name on the forwarder: hex SHA-256 of
   `<software> call forwarding 1\n`, the room, `\n` and the call; `forward_room`), `to {nodes}`,
-  `members {members: [{node, slot}]}`, `keyframe {place, kind}`.
+  `members {members: [{node, slot}]}`, `keyframe {place, kind}`, `members_again {}` (a computer
+  got media under a number it cannot place: the forwarder sends it alone `members` again).
 - Voice: `[0x01][place][counter u64][sealed][signature]`, what is sealed being `[number
   u16][packet]`.
 - Video: a stream headed `[kind][place]`, frames `[length u32][layer][key][counter u64][sealed]
@@ -109,6 +112,10 @@ the same as before the engine moved into the SDK.
 - Sealing is AES-256-GCM under a key each hub makes for the call; the signature is Ed25519 over
   `<software> call media 1\n`, the header and the sealed bytes. Both keys go only to the other
   computers, on the control stream (`key`), never to the forwarder.
+- Forwarded media that cannot be opened is passed by, logged once in a call for each number and
+  reason, and what is missing is asked for again at most every 2 s: `members_again` when its
+  number names nobody, `key_again` to its sender when its keys are missing or do not open it.
+  A build or a forwarder before 2.5.0 skips these lines.
 
 **To and from a client** (`Seat`):
 - Binary from the client: `0x01` and 960 samples; `0x02` (camera) or `0x03` (screen) and

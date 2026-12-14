@@ -30,6 +30,6 @@ pub(super) fn peer_control(state: &mut HubState, node: &str, generation: u64, li
                 tell_signal(state, &from, &data);
             }
         }
-        ControlLine::Hello { .. } | ControlLine::Participants { .. } | ControlLine::Keyframe { .. } | ControlLine::Key { .. } | ControlLine::Large { .. } => {}
+        ControlLine::Hello { .. } | ControlLine::Participants { .. } | ControlLine::Keyframe { .. } | ControlLine::Key { .. } | ControlLine::KeyAgain | ControlLine::Large { .. } => {}
     }
 }

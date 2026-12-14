@@ -40,6 +40,9 @@ pub enum ForwardLine {
     /// A computer stopped getting a group of the pictures of this computer's participant at
     /// `place` (camera or shared screen, by `kind`): their client is asked for a key frame.
     Keyframe { place: u8, kind: u8 },
+    /// A computer could not tell whose media arrived under a number: the forwarder tells it alone
+    /// who is in the call again (`Members`). A forwarder before it skips the line.
+    MembersAgain,
 }
 
 /// One computer connected to the forwarder for a call, and the number its media arrives under.

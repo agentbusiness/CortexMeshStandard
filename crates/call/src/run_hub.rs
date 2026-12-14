@@ -2,9 +2,9 @@ use tokio::sync::mpsc;
 
 use super::{
     CONTROL_WATCH, HubCommand, HubState, LINK_WATCH, close_hub, connect_forwarder, connect_peers, flush_inputs, forward_audio, forward_down, forward_keyframe, forward_members, forward_up,
-    forward_video, our_participants_changed, peer_absent, peer_audio, peer_control, peer_down, peer_key, peer_keyframe, peer_large, peer_participants, peer_up, peer_video, room_changed, route_peers,
-    seat_audio, seat_control, seat_control_answer, seat_control_end, seat_gone, seat_hello, seat_input, seat_joined, seat_keyframe, seat_large, seat_signal, seat_state, seat_video, still_here,
-    watch_control, watch_links,
+    forward_video, our_participants_changed, peer_absent, peer_audio, peer_control, peer_down, peer_key, peer_key_again, peer_keyframe, peer_large, peer_participants, peer_up, peer_video,
+    room_changed, route_peers, seat_audio, seat_control, seat_control_answer, seat_control_end, seat_gone, seat_hello, seat_input, seat_joined, seat_keyframe, seat_large, seat_signal, seat_state,
+    seat_video, still_here, watch_control, watch_links,
 };
 
 /// One call's media on this computer, until nobody is in the call here any more: every command (the
@@ -52,6 +52,7 @@ pub(super) async fn run_hub(mut state: HubState, mut commands: mpsc::Receiver<Hu
                         connect_peers(&mut state);
                     }
                     HubCommand::PeerKey { node, generation, seal, sign } => peer_key(&mut state, &node, generation, &seal, &sign),
+                    HubCommand::PeerKeyAgain { node, generation } => peer_key_again(&state, &node, generation),
                     HubCommand::ForwardUp { connection, control, control_in } => forward_up(&mut state, connection, control, control_in),
                     HubCommand::ForwardDown { generation } => forward_down(&mut state, generation),
                     HubCommand::ForwardMembers { generation, members } => forward_members(&mut state, generation, members),

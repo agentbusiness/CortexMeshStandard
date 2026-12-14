@@ -55,6 +55,8 @@ Its other settings come from the environment:
   mid-frame; when a group breaks on its way to a computer the sender is asked for a key frame
   (`keyframe {place, kind}` on its control stream, spaced out 1 s doubling to 8 s while that
   computer keeps falling behind).
+- **A computer that lost track is told again.** One that gets media under a number it cannot
+  place asks `members_again {}`, and it alone is told who is in the call (`members`).
 
 An app names the forwarder its calls use (`Rooms::forwarder`): its id and the relay it is found
 through. An app with none keeps its calls between its computers.

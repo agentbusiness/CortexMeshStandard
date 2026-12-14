@@ -35,6 +35,7 @@ pub(super) async fn read_control(
             }
             ControlLine::Keyframe { who, screen } => HubCommand::PeerKeyframe { node: node.clone(), who, screen },
             ControlLine::Key { seal, sign } => HubCommand::PeerKey { node: node.clone(), generation, seal, sign },
+            ControlLine::KeyAgain => HubCommand::PeerKeyAgain { node: node.clone(), generation },
             ControlLine::Large { participants } => HubCommand::PeerLarge { node: node.clone(), generation, participants },
             ControlLine::Hello { .. } => continue,
             line @ (ControlLine::Control { .. } | ControlLine::ControlState { .. } | ControlLine::Input { .. } | ControlLine::Signal { .. }) => {

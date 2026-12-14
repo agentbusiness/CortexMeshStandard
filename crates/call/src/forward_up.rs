@@ -25,5 +25,5 @@ pub(super) fn forward_up(state: &mut HubState, connection: Connection, control: 
     let link = new_link(&connection);
     let (path, rtt_ms) = Mesh::path_of(&connection);
     tracing::info!(room = %state.room, call = %state.call, %path, rtt_ms, "the call forwarder is connected");
-    state.forward = Some(Forward { generation, connection, lines, slots: HashMap::new(), members: BTreeSet::new(), to: BTreeSet::new(), videos: HashMap::new(), link });
+    state.forward = Some(Forward { generation, connection, lines, slots: HashMap::new(), members: BTreeSet::new(), to: BTreeSet::new(), videos: HashMap::new(), link, members_asked: None });
 }

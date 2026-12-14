@@ -74,6 +74,7 @@ pub(super) fn peer_up(
             videos: HashMap::new(),
             link,
             key: None,
+            key_asked: None,
             forwarded: false,
             route_wanted: false,
             route_since: std::time::Instant::now(),

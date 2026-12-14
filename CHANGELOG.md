@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.5.0
+
+- **Forwarded media that cannot be opened is asked for again** (`cortex-call`). A computer that
+  gets voice or video through the forwarder under a number it cannot place sends the forwarder
+  `members_again {}`; one that has no keys of the sender, or whose keys do not open it, sends the
+  sender `key_again {}` on their control stream, and the sender tells `key` again. At most every
+  2 s each. Each reason is logged once in a call for each number. Before, such media was passed by
+  without a word: in a call of three or more, where everything goes through the forwarder, a
+  computer whose keys or list went missing heard and saw nothing of one person for the rest of the
+  call, while that person heard and saw it.
+- **The forwarder answers `members_again {}`** (`cortex-call-forwarder`): the asking computer alone
+  is sent `members`.
+- Both lines are new and skipped by earlier builds and forwarders, so mixed versions keep working
+  as before. What an app must do: take this version and redeploy its forwarder binary.
+
 ## 2.4.0
 
 - **Files with an ask** (`contracts::chat`): `FileOffer {id, name, mime, size}`, carried as
