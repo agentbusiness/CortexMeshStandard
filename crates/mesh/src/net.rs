@@ -70,9 +70,27 @@ const OPEN_STREAM: Duration = Duration::from_secs(5);
 /// took the stream and never answered held every push after it: a dial never returned, and the
 /// card round stopped for every other member.
 const PUSH_ANSWER: Duration = Duration::from_secs(10);
+/// How long a connection may go without a datagram from its member before [`Mesh::wake`] takes it
+/// for gone: iroh sends a heartbeat on every path every 5 s, so two missed ones mean the path
+/// died while this computer slept or was held back.
+const SILENT: Duration = Duration::from_secs(10);
+/// How often the connections are looked at, the members dialed and the rest of the round run.
+const ROUND: Duration = Duration::from_secs(15);
+/// How far the wall clock may run ahead of the monotonic one over one round before the round
+/// counts as a wake: the monotonic clock stands still while the computer sleeps.
+const CLOCK_GAP: Duration = Duration::from_secs(30);
 /// Streams a member may hold open at once on one connection, each way (a forwarded app's module
 /// requests; a forwarder's video, one stream per sender).
 const MAX_STREAMS: u32 = 1024;
+
+/// What was last heard on one member's connection: which connection, how many datagrams had
+/// arrived on it, and when that count was first seen (wall clock, ms).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Heard {
+    connection: usize,
+    datagrams: u64,
+    at_ms: u64,
+}
 
 // --- accepting ---------------------------------------------------------------------------------
 
@@ -566,7 +584,16 @@ impl Mesh {
             mesh.refresh_local();
             mesh.dial_all().await;
             loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
+                let (steady, wall) = (std::time::Instant::now(), now_ms());
+                tokio::time::sleep(ROUND).await;
+                // A computer that slept wakes here with its connections dead but still held.
+                let ran = u128::from(now_ms().saturating_sub(wall));
+                if ran.saturating_sub(steady.elapsed().as_millis()) > CLOCK_GAP.as_millis() {
+                    tracing::info!("this computer slept; its members are reached again");
+                    mesh.wake().await;
+                } else {
+                    mesh.silent_connections();
+                }
                 mesh.load_changed();
                 mesh.refresh_local();
                 mesh.dial_all().await;
@@ -593,6 +620,49 @@ impl Mesh {
     /// This node's address, for the others to dial without a lookup.
     pub fn my_addr(&self) -> Option<EndpointAddr> {
         self.endpoint.get().map(Endpoint::addr)
+    }
+
+    /// Reach the members again at once, after this computer woke, its screen was unlocked or its
+    /// network changed: the endpoint looks at its network again, a connection nothing was heard on
+    /// for [`SILENT`] is closed (it would stop [`Mesh::dial_all`] dialing its member), every member
+    /// not connected is dialed and the card goes to every connected one. The app calls it when it
+    /// learns of a wake; the mesh's own round calls it when its clocks show the computer slept.
+    pub async fn wake(self: &Arc<Self>) {
+        if let Some(endpoint) = self.endpoint.get() {
+            endpoint.network_change().await;
+        }
+        for (node, connection) in self.silent_connections() {
+            connection.close(0u32.into(), b"silent");
+            self.disconnected(&node, &connection);
+        }
+        self.dial_all().await;
+        self.push_card().await;
+    }
+
+    /// Takes in what was heard on every connection since the last look, and returns the ones
+    /// nothing arrived on for [`SILENT`]. Looked at each round, so a wake measures from the last
+    /// round, on the wall clock, which goes on while the computer sleeps.
+    pub(crate) fn silent_connections(&self) -> Vec<(String, Connection)> {
+        let connections = self.connections();
+        let now = now_ms();
+        let mut heard = crate::service::lock(&self.heard);
+        heard.retain(|node, _| connections.contains_key(node));
+        let mut silent = Vec::new();
+        for (node, connection) in connections {
+            let datagrams = connection.stats().udp_rx.datagrams;
+            let id = connection.stable_id();
+            match heard.get_mut(&node) {
+                Some(last) if last.connection == id && last.datagrams == datagrams => {
+                    if now.saturating_sub(last.at_ms) > SILENT.as_millis() as u64 {
+                        silent.push((node, connection));
+                    }
+                }
+                _ => {
+                    heard.insert(node, Heard { connection: id, datagrams, at_ms: now });
+                }
+            }
+        }
+        silent
     }
 
     /// Dial every member not connected now.

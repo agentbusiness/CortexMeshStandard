@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.0
+
+- **Reach the members again after a wake** (`Mesh::wake`): the endpoint looks at its network again
+  (`network_change`), a member's connection nothing was heard on for 10 seconds is closed, every
+  member not connected is dialed, and the card goes to every connected one. Before, a computer
+  that woke from sleep kept its dead connections, `dial_all` skipped their members as connected,
+  and the members stayed unreachable until QUIC noticed, with requests to them timing out
+  meanwhile. An app calls it when it learns of a wake or an unlocked screen.
+- The mesh's 15-second round calls it by itself when the wall clock ran more than 30 seconds ahead
+  of the monotonic one over a round: the computer slept, whether or not the app said so.
+- Nothing changes on the wire; an app takes this version as it is.
+
 ## 2.2.0
 
 - `chat.agent.ready {agent}` (`contracts::chat::methods::READY`): someone is about to talk to an

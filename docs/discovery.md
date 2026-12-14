@@ -46,6 +46,12 @@ One QUIC connection per member (iroh): direct on the local network, hole-punched
 elsewhere. Relays are what the app declares (its config's `relays`, else the app's declared
 default); no public relay is used unless declared.
 
+A computer that wakes from sleep reaches its members again at once (`Mesh::wake`): it looks at its
+network again, closes the connections nothing was heard on for 10 seconds and dials every member
+not connected. The app calls it when it learns of a wake or an unlocked screen; the mesh's own
+15-second round calls it when its wall clock ran more than 30 seconds ahead of its monotonic clock,
+which stands still while the computer sleeps.
+
 | ALPN | Carries |
 |---|---|
 | `cortex/frame/1` | requests between members, one stream each |

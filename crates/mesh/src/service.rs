@@ -176,6 +176,9 @@ pub struct Mesh {
     /// ([`crate::card::fingerprint`]): a card goes to a member only when it differs.
     pub(crate) sent_cards: Mutex<HashMap<String, String>>,
     conns: Mutex<HashMap<String, Connection>>,
+    /// What was last heard on each member's connection ([`crate::net::Heard`]), for
+    /// [`Mesh::wake`] to tell a connection that went silent while this computer slept.
+    pub(crate) heard: Mutex<HashMap<String, crate::net::Heard>>,
     pub endpoint: OnceLock<Endpoint>,
     pub router: OnceLock<Router>,
     pub mdns: OnceLock<MdnsAddressLookup>,
@@ -260,6 +263,7 @@ impl Mesh {
             my_card: Mutex::new(None),
             sent_cards: Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
+            heard: Mutex::new(HashMap::new()),
             endpoint: OnceLock::new(),
             router: OnceLock::new(),
             mdns: OnceLock::new(),
