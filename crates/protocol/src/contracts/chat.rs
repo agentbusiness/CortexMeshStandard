@@ -11,6 +11,10 @@
 //!   writes to the person with [`methods::PERSON_MESSAGE_SEND`] when no stream is open, say to
 //!   deliver an answer whose stream broke or to tell them something later. `key` makes it
 //!   idempotent.
+//! - **Files** go by reference, never inline: an ask names them ([`FileOffer`] in `files`) and
+//!   the agent's app pulls each from the asking app with [`methods::PERSON_FILE_READ`], streamed
+//!   as [`FileChunk`]s of [`FILE_CHUNK_BYTES`] and resumed after the last chunk it holds. A host
+//!   declares that it takes files ([`AgentInfo::files`]); one that does not is offered none.
 //! - **The person** is their email ([`email_key`]). A call made for a person carries a
 //!   [`PersonProof`] in `person_proof`: a pass signed with the person's own key for exactly this
 //!   pair of computers, and that key. The serving mesh checks it (`cortex_mesh::person`) and stamps
@@ -49,6 +53,9 @@ pub mod methods {
     pub const READY: &str = "chat.agent.ready";
     /// [`super::PersonMessage`] -> [`super::PersonMessageSent`].
     pub const PERSON_MESSAGE_SEND: &str = "chat.person.message.send";
+    /// [`super::FileReadParams`] -> streamed [`super::FileChunk`]s, then [`super::FileRead`]: a
+    /// file an [`super::Ask`] offered, read by the agent's app from the app that asked.
+    pub const PERSON_FILE_READ: &str = "chat.person.file.read";
 }
 
 /// The purpose a person signs a pass for.
@@ -198,6 +205,10 @@ pub struct AgentInfo {
     /// This computer is set up to stay on for others (a server).
     #[serde(default)]
     pub server: bool,
+    /// The agent takes files with an ask ([`Ask::files`]). A host on an earlier version says
+    /// nothing, which reads as false: it is offered no files.
+    #[serde(default)]
+    pub files: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -252,6 +263,59 @@ pub struct Ask {
     /// and time. Empty when the asking app does not know it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub time_zone: String,
+    /// The files given with this message, by reference: the agent's app reads each from the
+    /// asking app ([`methods::PERSON_FILE_READ`]). With files, `text` may be empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileOffer>,
+}
+
+/// A file given with a message, by reference: what it is called, what it is and how large.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileOffer {
+    /// The asking app's id for the file, unique within the message.
+    pub id: String,
+    /// Its name for people, as the person sees it.
+    pub name: String,
+    /// Its media type; empty when not known.
+    #[serde(default)]
+    pub mime: String,
+    /// Its size in bytes.
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// How many bytes one [`FileChunk`] holds before encoding, the last of a file excepted: well
+/// under a frame's size once in base64.
+pub const FILE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Reads a file an ask offered: the turn's key, the file's id, and the chunks already held.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileReadParams {
+    pub conversation: String,
+    pub message: String,
+    /// [`FileOffer::id`].
+    pub file: String,
+    /// Chunks with a larger `seq` are sent: 0 reads from the start, the last `seq` held resumes a
+    /// broken read.
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+/// One part of a file, in order; `seq` counts from 1 within the file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileChunk {
+    pub seq: u64,
+    /// The bytes, base64 (standard alphabet, padded).
+    pub data: String,
+}
+
+/// The end of a file read: every chunk after `after_seq` was sent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileRead {
+    /// The last chunk's `seq`; 0 for an empty file.
+    pub last_seq: u64,
+    /// The whole file's size in bytes.
+    pub size: u64,
 }
 
 /// [`Ask::moment`]: the person just joined a voice call with the agent (`mode` is `voice`).
@@ -280,6 +344,10 @@ pub struct ContextLine {
     pub text: String,
     /// Unix milliseconds.
     pub at: u64,
+    /// The files the line came with, by name; the agent reads only an ask's own
+    /// ([`Ask::files`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileOffer>,
 }
 
 /// One item of a turn, in order; `seq` counts from 1 within the turn.
@@ -405,6 +473,9 @@ pub struct TurnRecord {
     pub node: String,
     /// running | done | failed
     pub state: String,
+    /// The files the person gave with the message, as they named them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileOffer>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

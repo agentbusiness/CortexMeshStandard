@@ -33,6 +33,15 @@ chats shares `chat.person`. The contract is `cortex_protocol::contracts::chat`.
   to it, a call with it starting). No turn starts and nothing is answered: the host gets ready, so
   the message that follows is not held up by a connection to its model. It is cheap and safe to
   send often; an agent that does not know it refuses it, and the sender ignores the refusal.
+- **Files.** An `Ask` may carry `files` (`FileOffer`: `id`, `name`, `mime`, `size`), and then its
+  `text` may be empty. Files go by reference, never inline: the agent's app reads each from the
+  asking app with `chat.person.file.read {conversation, message, file, after_seq}`, streamed as
+  `FileChunk {seq, data}` (base64 of at most `FILE_CHUNK_BYTES`, 256 KiB, each; `seq` counts from
+  1) and ending with `FileRead {last_seq, size}`. There is no limit on a file's size; a broken
+  read resumes with the last `seq` held as `after_seq`. The asking app serves only a file an ask
+  it sent named, and only to a member that offers `chat.agent`. A host says it takes files with
+  `AgentInfo.files`; a host on an earlier version says nothing, reads as false and is offered
+  none. `TurnRecord.files` and `ContextLine.files` name the files a line came with.
 - **Later.** `chat.agent` hosts write to a person with `chat.person.message.send` (idempotent by
   `key`) on a computer that is a home of that person.
 - **The person.** A call made for a person carries `person_proof`. The serving mesh checks the

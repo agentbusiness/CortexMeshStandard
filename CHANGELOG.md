@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.4.0
+
+- **Files with an ask** (`contracts::chat`): `FileOffer {id, name, mime, size}`, carried as
+  `files` on `Ask`, `TurnRecord` and `ContextLine`. An ask with files may have empty `text`.
+- `chat.person.file.read` (`methods::PERSON_FILE_READ`, `FileReadParams {conversation, message,
+  file, after_seq}`): the agent's app reads an offered file from the asking app, streamed as
+  `FileChunk {seq, data}` (base64, `FILE_CHUNK_BYTES` = 256 KiB of bytes each) and ending with
+  `FileRead {last_seq, size}`; `after_seq` resumes a broken read. Files are never sent inline, so
+  no file meets the frame's size.
+- `AgentInfo.files`: a host declares that its agent takes files. A host on an earlier version
+  reads as false and is offered none.
+- What an app must do: a host that takes files answers `files: true` in `chat.agent.list` and
+  reads each offered file before its turn starts; an app that shows a person's chats and offers
+  files serves `chat.person.file.read` for the files of the asks it sent. Every new field is
+  optional: an app that does neither takes this version as it is.
+
 ## 2.3.0
 
 - **Reach the members again after a wake** (`Mesh::wake`): the endpoint looks at its network again
