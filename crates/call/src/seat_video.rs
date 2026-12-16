@@ -12,8 +12,8 @@ const RAISE_AFTER: Duration = Duration::from_secs(4);
 /// One encoded video frame of a client, `[layer][key][timestamp u64 LE][config length u16
 /// LE][config json][frame]`, of its camera or of its shared screen: to the other clients here, and to
 /// every other computer in the call on that participant's stream of it. A computer that is behind is
-/// sent fewer temporal layers; one whose path is spared is sent the base layer alone
-/// (`watch_links`), never nothing. After a base-layer frame that could not be sent, nothing more
+/// sent fewer temporal layers; one where much waits is sent no picture until the voice is on time
+/// again (`pace_links`). After a base-layer frame that could not be sent, nothing more
 /// of that group is (it could not be decoded) and the client is asked for a key frame
 /// (`ask_client_key`); a key frame always goes in, ahead of whatever of the old group still waits
 /// (`line_put`). A camera that
@@ -48,9 +48,13 @@ pub(super) fn seat_video(state: &mut HubState, who: &str, frame: Bytes, screen: 
     let stream = if screen { format!("{who}|screen") } else { who.to_string() };
     let now = Instant::now();
     for peer in state.peers.values_mut().filter(|peer| !peer.forwarded) {
+        // One the forwarder carries has no path of its own: it is reached once its keys came.
+        let Some(connection) = peer.way.direct().cloned() else { continue };
+        if peer.link.pace.stopped() {
+            continue;
+        }
         let small = !screen && peer.large_wanted.as_ref().is_some_and(|large| !large.contains(who));
-        let top = if peer.link.limit >= 1 || small { 0 } else { u8::MAX };
-        let connection = peer.connection.clone();
+        let top = if small { 0 } else { u8::MAX };
         let out = peer.videos.entry(stream.clone()).or_insert_with(|| {
             let line = new_line();
             tokio::spawn(write_video(connection, line.clone()));

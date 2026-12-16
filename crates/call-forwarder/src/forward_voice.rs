@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use bytes::{BufMut, BytesMut};
 
 use cortex_call::{AUDIO, FORWARD_VOICE_WAITING_MOST, SIGNATURE_BYTES};
@@ -25,6 +27,8 @@ pub(crate) fn forward_voice(sending: &Sending, datagram: &[u8]) {
         let waiting = listener.datagram_room.saturating_sub(listener.connection.datagram_send_buffer_space());
         if waiting <= FORWARD_VOICE_WAITING_MOST {
             let _ = listener.connection.send_datagram(out.clone());
+        } else {
+            listener.down.behind.store(true, Ordering::Relaxed);
         }
     }
 }

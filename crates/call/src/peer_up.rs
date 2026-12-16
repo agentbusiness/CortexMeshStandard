@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use cortex_mesh::live::{Connection, RecvStream, SendStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
+use super::carry::{Carried, CarryLine, PeerWire, Way, carry_line};
 use super::{
-    ControlLine, Event, HubState, PeerState, SenderKey, connect_forwarder, new_link, read_control, read_datagrams, read_videos, request_keyframes, send_key, send_senders, sender_index, tell_large,
-    write_control,
+    ControlLine, Event, HubState, PeerState, SenderKey, connect_forwarder, new_link, read_carried, read_control, read_datagrams, read_videos, request_keyframes, send_key, send_senders, sender_index,
+    tell_large, write_carried, write_control,
 };
 
 /// What waits on its way to one peer's control stream.
@@ -23,46 +24,70 @@ const CONTROL_QUEUE: usize = 64;
 /// gone. Until 2026-11-24 the old one, dead but not yet timed out, was kept as the preferred one
 /// and every new connection was closed as "already connected" for half a minute or more: a
 /// computer that joined again waited that long to hear or see anyone.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn peer_up(
-    state: &mut HubState,
-    node: String,
-    hub: String,
-    connection: Connection,
-    participants: Vec<String>,
-    decodes: Vec<String>,
-    control: SendStream,
-    control_in: RecvStream,
-    pending: Vec<u8>,
-    dialed: bool,
-) {
-    let preferred = if dialed { state.me.as_str() < node.as_str() } else { node.as_str() < state.me.as_str() };
-    if !preferred && state.peers.get(&node).is_some_and(|old| old.preferred && (old.hub == hub || hub.is_empty())) {
-        connection.close(0u32.into(), b"already connected");
-        return;
-    }
+///
+/// A computer the forwarder carries (`PeerWire::Carried`) never replaces a connection, and any
+/// connection replaces it.
+pub(super) fn peer_up(state: &mut HubState, node: String, hub: String, participants: Vec<String>, decodes: Vec<String>, wire: PeerWire) {
+    let preferred = match &wire {
+        PeerWire::Direct { connection, dialed, .. } => {
+            let preferred = if *dialed { state.me.as_str() < node.as_str() } else { node.as_str() < state.me.as_str() };
+            if !preferred && state.peers.get(&node).is_some_and(|old| old.preferred && (old.hub == hub || hub.is_empty())) {
+                connection.close(0u32.into(), b"already connected");
+                return;
+            }
+            state.unreachable.remove(&node);
+            preferred
+        }
+        PeerWire::Carried(carried) => {
+            // A later session took its place, or the forwarder is gone.
+            if state.carries.get(&node).is_none_or(|carry| carry.id != carried.id) {
+                return;
+            }
+            if state.peers.get(&node).is_some_and(|old| old.way.direct().is_some()) {
+                state.carries.remove(&node);
+                let _ = carried.lines.try_send(carry_line(&node, &CarryLine::Close { session: carried.seal.session.clone() }));
+                return;
+            }
+            state.unreachable.insert(node.clone());
+            false
+        }
+    };
     let before = state.peers.remove(&node).map(|old| {
-        old.connection.close(0u32.into(), b"replaced");
+        old.way.close(0, b"replaced");
         old.participants
     });
     state.next_generation += 1;
     let generation = state.next_generation;
     let (lines, receiver) = mpsc::channel::<ControlLine>(CONTROL_QUEUE);
-    tokio::spawn(write_control(state.calls.clone(), control, receiver));
-    tokio::spawn(read_control(state.calls.clone(), state.room.clone(), connection.clone(), control_in, pending, node.clone(), generation, state.commands.clone()));
-    tokio::spawn(read_datagrams(connection.clone(), node.clone(), generation, state.commands.clone()));
-    tokio::spawn(read_videos(connection.clone(), node.clone(), generation, state.commands.clone()));
+    let (way, link) = match wire {
+        PeerWire::Direct { connection, control, control_in, pending, .. } => {
+            tokio::spawn(write_control(state.calls.clone(), state.room.clone(), control, receiver));
+            tokio::spawn(read_control(state.calls.clone(), state.room.clone(), connection.clone(), control_in, pending, node.clone(), generation, state.commands.clone()));
+            tokio::spawn(read_datagrams(connection.clone(), node.clone(), generation, state.commands.clone()));
+            tokio::spawn(read_videos(connection.clone(), node.clone(), generation, state.commands.clone()));
+            let (path, rtt_ms) = cortex_mesh::Mesh::path_of(&connection);
+            tracing::info!(room = %state.room, call = %state.call, node = %&node[..node.len().min(10)], %path, rtt_ms, participants = participants.iter().filter(|who| !who.is_empty()).count(), "a computer joined a call's media");
+            let link = new_link(Some(&connection));
+            (Way::Direct(connection), link)
+        }
+        PeerWire::Carried(carried) => {
+            let Carried { id, seal, open, incoming, lines: forward } = *carried;
+            let stop = Arc::new(Notify::new());
+            let session = seal.session.clone();
+            tokio::spawn(write_carried(state.calls.clone(), state.room.clone(), node.clone(), seal, forward.clone(), receiver));
+            tokio::spawn(read_carried(state.calls.clone(), state.room.clone(), node.clone(), id, generation, open, incoming, forward.clone(), stop.clone(), state.commands.clone()));
+            tracing::info!(room = %state.room, call = %state.call, node = %&node[..node.len().min(10)], participants = participants.iter().filter(|who| !who.is_empty()).count(), "a computer joined a call's media through the forwarder: the two cannot connect to each other");
+            (Way::Carried { node: node.clone(), session, lines: forward, stop }, new_link(None))
+        }
+    };
     for who in participants.iter().filter(|who| !who.is_empty()) {
         sender_index(state, SenderKey::There { node: node.clone(), who: who.clone() });
     }
-    let link = new_link(&connection);
-    let (path, rtt_ms) = cortex_mesh::Mesh::path_of(&connection);
-    tracing::info!(room = %state.room, call = %state.call, node = %&node[..node.len().min(10)], %path, rtt_ms, participants = participants.iter().filter(|who| !who.is_empty()).count(), "a computer joined a call's media");
     state.peers.insert(
         node.clone(),
         PeerState {
             generation,
-            connection,
+            way,
             preferred,
             hub,
             participants: participants.clone(),

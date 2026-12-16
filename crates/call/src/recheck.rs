@@ -23,7 +23,7 @@ pub(super) async fn recheck(state: &mut HubState) {
     let cut: Vec<String> = state.peers.iter().filter(|(_, peer)| peer.participants.iter().any(|who| !who.is_empty() && !members.contains(who))).map(|(node, _)| node.clone()).collect();
     for node in cut {
         if let Some(peer) = state.peers.remove(&node) {
-            peer.connection.close(5u32.into(), b"not a member");
+            peer.way.close(5, b"not a member");
             peer_removed(state, &node, &peer.participants);
         }
     }

@@ -43,6 +43,11 @@ pub enum ForwardLine {
     /// A computer could not tell whose media arrived under a number: the forwarder tells it alone
     /// who is in the call again (`Members`). A forwarder before it skips the line.
     MembersAgain,
+    /// One line of the session of two computers that cannot connect to each other
+    /// (`docs/calls.md`, *The carried way*). To the forwarder, `node` is the computer it is for;
+    /// from it, the computer it is from, as its connection was authenticated. What it says is
+    /// between the two: the forwarder does not read it. A forwarder before it skips the line.
+    Carry { node: String, line: serde_json::Value },
 }
 
 /// One computer connected to the forwarder for a call, and the number its media arrives under.

@@ -29,9 +29,9 @@ them, the same text on every computer.
 | `mesh()` | the mesh this computer is on now |
 | `forwarder()` | the call forwarder to use (`Forwarder { id, relay }`), or none |
 | `present(room, call)` | who the app knows in the call and on which computer (`Present`: `In`, `Away`, `Out`); from memory, no await |
-| `proofs()` | this computer's statements that it speaks for its participants, sent with every hello |
-| `proven(node, proofs)` | the participants `node` proved it speaks for |
-| `members(room)` | the room's members now |
+| `proofs(room)` | this computer's statements that it speaks for its participants in the room's call, and what else shows they belong in it; sent with every hello |
+| `proven(room, node, proofs)` | the participants `node` proved it speaks for; asked before `members` |
+| `members(room)` | who may be in the room's call now |
 | `names()` | how seats show each participant (`Shown { id, name }`) |
 | `key(named)` | the app's key for a participant as a client names them |
 | `happened(room, call, event)` | an `Event` for the app to keep or show; it does not wait |
@@ -54,6 +54,12 @@ media here and is the only thing that touches it. It ends when nobody is in the 
   too when no connection came within 3 s. Of two connections between the same two hubs, the lower
   one's dial stays; a connection from a new hub of the same computer always replaces the old one.
   After a loss each dials again, waiting 1 s, then up to 8 s, while both are in the call.
+  Whom to dial is what the app says of who is in the call (`Rooms::present`), and every computer
+  the forwarder lists (`members`): when neither of two computers heard from the app that the
+  other is in the call, the list still brings them together. The list only says whom to dial; the
+  check below decides. A listed computer the app does not show is taken up once for as long as it
+  stays listed. Dialling tells it the room, the call and who is in it here, as any hello does; only
+  members of the mesh are dialled. Without a forwarder only `Rooms::present` counts.
 - **The check.** Both say hello first: the room, the call, the participants they are in it for,
   the statements for them, and the codecs they decode. Each checks that every participant named is
   a member of the room now and that the other computer proved it speaks for them; otherwise the
@@ -67,21 +73,47 @@ media here and is the only thing that touches it. It ends when nobody is in the 
   A camera goes whole to a computer that shows it large and otherwise in its base layer alone;
   shared screens always go whole. At most eight frames wait per path; a key frame always gets in,
   drops what waits of the old group and ends a write of it under way (`VideoLine`,
-  `write_fresh`). A path that falls behind gets fewer layers, and a broken group asks the sender
-  for a key frame, 1 s doubling to 8 s.
-- **Paths.** Every path is looked at twice a second (kind, round trip, loss, waiting). A troubled
-  path is spared a step at a time (`limit` 1 to 3) and the clients here send at the size the
-  weakest path takes (`pressure`).
+  `write_fresh`). A broken group asks the sender for a key frame, 1 s doubling to 8 s.
+- **Voice goes first** (`Pace`). A path that is sent more than it carries loses nothing at first:
+  the network in between keeps it waiting, and the voice waits behind the pictures. Every path is
+  looked at ten times a second for how much longer its round trip is than its own shortest, and for
+  how long nothing came back. Pictures start at 400 kbit/s. While the path is at most 60 ms longer
+  and what is allowed is used, they grow by half each second, up to 4.5 Mbit/s, and slowly near a
+  rate that was too much in the last 15 s. From 120 ms, on 8 % loss, or when voice or video had to
+  wait here, they shrink to three fifths. From 250 ms they stop: what is on its way is dropped, and
+  they go again from a key frame once the path is below 100 ms. The voice is never stopped.
+- **What the clients send.** The bits the weakest path takes go to every client here as `pressure
+  {level, bitrate}`, for its camera and its shared screen together; the client changes its encoder's
+  bit rate, and asks for no key frame for it. Computers that are sent to directly cap it too: 1.5
+  Mbit/s from four of them, 400 kbit/s from six.
+- **Paths.** Every path's kind, round trip and loss are looked at twice a second. `limit` in `links`
+  says how far one is spared: 0 not at all (also while pictures only start small), 1 and 2 smaller
+  pictures, 3 the smallest or none.
+- **The rest of the mesh is kept small during a call** (`Mesh::spare_line`): members not heard of
+  in the last ten minutes are not dialled until it ends.
 - **Control.** A participant asks to use a sharer's pointer and keys; only the sharer's answer
   gives it, to one participant at a time. Everything is decided on the sharer's computer, and the
   input is posted there (macOS, Core Graphics at the HID tap; elsewhere control is unavailable).
   It ends at the sharer's own input, at take back, when the share changes or a seat or connection
   ends.
-- **The forwarder.** Where the app has one, the hub connects to it as soon as another computer is
-  in the call. A computer is sent this computer's media through it when the call has three
+- **The forwarder.** Where the app has one, the hub connects to it as soon as someone is in the
+  call here: it lists who is connected to it, and that list is how computers that heard nothing
+  of each other find each other. A computer is sent this computer's media through it when the call has three
   computers or more, or when the only path to it is a relay, once both are connected to the
   forwarder and keys were told; a way must hold for 3 s before it is taken, the way back is taken
   at once.
+- **The carried way.** When a dial finds no way to a computer the forwarder lists, the forwarder
+  carries the two. The one whose key sorts lower opens a session (the other asks it to, `ask`):
+  each makes an X25519 key for it and signs it with its mesh key, over the call, both computers
+  and the key it answers. From the two keys both derive one AES-256-GCM key each way, bound to all
+  of that (HKDF-SHA256). The hellos, the check and every later control line then go sealed and
+  numbered from 0; a line lost, repeated, out of turn or changed ends the session, and it is
+  opened again after 1 s. Only a member of the mesh is answered. The forwarder sees that the two
+  exchange lines, when, and how long they are; it cannot read, make up or replay one. It can
+  withhold them, as it can the media. Voice and video to that computer go through the forwarder
+  however small the call is, and its link shows as `relay`. A control line over 180 KiB is not
+  carried. The two are dialled on, every 30 s while carried, and a connection replaces the session
+  at once. Each wait while a session opens is 10 s at most.
 
 ## The wire
 
@@ -103,7 +135,11 @@ the same as before the engine moved into the SDK.
 - A control stream of JSON lines: `join {room}` (the call's name on the forwarder: hex SHA-256 of
   `<software> call forwarding 1\n`, the room, `\n` and the call; `forward_room`), `to {nodes}`,
   `members {members: [{node, slot}]}`, `keyframe {place, kind}`, `members_again {}` (a computer
-  got media under a number it cannot place: the forwarder sends it alone `members` again).
+  got media under a number it cannot place: the forwarder sends it alone `members` again),
+  `carry {node, line}` (a line for `node`, handed to it with `node` the sender; `line` is `ask {}`,
+  `open {key, signature}`, `opened {to, key, signature}`, `sealed {session, number, sealed}` or
+  `close {session}`, tagged by `t`; keys and signatures in hexadecimal, `sealed` in base64). A
+  build or a forwarder before 2.6.0 skips it.
 - Voice: `[0x01][place][counter u64][sealed][signature]`, what is sealed being `[number
   u16][packet]`.
 - Video: a stream headed `[kind][place]`, frames `[length u32][layer][key][counter u64][sealed]
@@ -126,5 +162,5 @@ the same as before the engine moved into the SDK.
   allow}`, `control_end`, `signal {data}`.
 - Binary to the client: `0x01 [index]` and samples; `0x02` or `0x03 [index][key][timestamp]
   [config length][config]` and the frame.
-- Text to the client: `senders`, `decodable`, `keyframe`, `pressure {level}`, `links {links}`,
+- Text to the client: `senders`, `decodable`, `keyframe`, `pressure {level, bitrate}`, `links {links}`,
   `signal`, `control`, `control_request`, `control_area`, `control_unavailable`.

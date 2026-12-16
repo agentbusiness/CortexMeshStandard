@@ -9,14 +9,16 @@ const RAISE_AFTER: Duration = Duration::from_secs(4);
 /// One video frame of a participant here for the computers reached through the forwarder, on that
 /// participant's stream to it: sealed and signed as `[length u32 BE][layer][key][counter u64
 /// BE][sealed][signature]`, where what is sealed is `[timestamp u64 BE][config length u16
-/// BE][config][frame]`. When the way to the forwarder is spared it is sent the cameras' base layer
-/// alone (`watch_links`), never nothing; after a base-layer frame that could not be sent, nothing
+/// BE][config][frame]`. While much waits on the way to the forwarder no picture is sent (`pace_links`); after a base-layer frame that could not be sent, nothing
 /// more of that group, and the client of `who` is asked for a key frame (`ask_client_key`), which
 /// always goes in ahead of what is left of the old group (`line_put`). `small`: no computer
 /// reached through the forwarder shows this camera large, so its base layer alone goes.
 pub(super) fn video_to_forwarder(state: &mut HubState, who: &str, stream: &str, packet: &VideoPacket, small: bool) {
     let Some(forward) = state.forward.as_mut().filter(|forward| !forward.to.is_empty()) else { return };
-    let top = if forward.link.limit >= 1 || small { 0 } else { u8::MAX };
+    if forward.link.pace.stopped() {
+        return;
+    }
+    let top = if small { 0 } else { u8::MAX };
     let connection = forward.connection.clone();
     let out = forward.videos.entry(stream.to_string()).or_insert_with(|| {
         let line = new_line();

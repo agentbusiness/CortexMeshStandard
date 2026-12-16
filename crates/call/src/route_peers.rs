@@ -9,9 +9,10 @@ use super::{FORWARD_FROM, ForwardLine, HubState, ROUTE_SETTLE, SeatOut};
 /// or through the forwarder, and tells the forwarder who its media is for.
 ///
 /// Through the forwarder: when the call is large (this computer then sends once, however many
-/// are in it), or when the only path to that computer is a relay; and only while both computers
+/// are in it), when the only path to that computer is a relay, or when there is none and the
+/// forwarder carries the two (its link says `relay`); and only while both computers
 /// are connected to the forwarder and that computer told its keys. A way must have been the
-/// forwarder's for a few seconds before it is taken; the way back to direct is taken at once.
+/// forwarder's for a few seconds before it is taken, unless there is no other; the way back to direct is taken at once.
 /// One look after a change the clients are asked for key frames, so pictures start on the new way.
 pub(super) fn route_peers(state: &mut HubState) {
     let now = Instant::now();
@@ -34,7 +35,7 @@ pub(super) fn route_peers(state: &mut HubState) {
             peer.route_wanted = want;
             peer.route_since = now;
         }
-        let settle = if want { ROUTE_SETTLE } else { Duration::ZERO };
+        let settle = if want && peer.way.direct().is_some() { ROUTE_SETTLE } else { Duration::ZERO };
         if peer.forwarded != want && now.duration_since(peer.route_since) >= settle {
             peer.forwarded = want;
             peer.videos.clear();

@@ -16,8 +16,15 @@ holds and its calls stay on this computer again.
 
 - The computer that owns a model decides who uses it: it grants a slot while it has one free, as
   many as its model declares (`slots`), to any number of sessions from any computer. A computer
-  that runs 100 slots can serve 8 calls of one other computer at once. A freed slot goes to the
-  call that has waited longest; a person's call waits only for another person's.
+  that runs 100 slots can serve 8 calls of one other computer at once.
+- A freed slot goes to the next call of the model's line: the calls a person waits for
+  (`foreground`), this computer's and the members' alike, before the others, each by when it began
+  to wait. After a person's call that went before a waiting one, the oldest of those is next, so
+  neither side waits for ever. A member from before `foreground` travelled counts as background.
+- A person's call on their own computer is granted at once when the engine puts a person's request
+  before the work it runs. An engine that answers in arrival order says so in its slots
+  (`in_arrival_order`): the call then needs a free slot like any other, and goes to the next model
+  when there is none.
 - Every model with one of the claim's tags counts. A model's family is never a reason to pass it
   by.
 - A claim that finds nothing free waits at every model it could use; the first grant wins.
@@ -26,6 +33,12 @@ holds and its calls stay on this computer again.
 - This computer comes first in every case: a free model here (this app's own, the one it hands
   its tags to, or another app's) takes the call before any other computer, whatever their sizes.
   Only when none here is free does the call go to the local network, then to remote members.
+- The order among the models is one function (`claims::order`): the better tag, the nearer, the
+  stronger, the one that holds the prompt, the faster. A card carries what is measured of each
+  model: writing speed (`tok_s`), reading speed (`prefill_tok_s`) and load time (`load_ms`), 0 when
+  not measured. Speeds and load time order nothing but the last tie.
+- A placement says why (`reason`: `free` or `turn`), how long the claim waited (`waited_ms`) and
+  which models it could use, in order, with what each answered (`candidates`).
 - Slots share one context pool: a call holds the tokens it states; one too big for what is free
   waits, and the calls behind it wait behind it.
 - `mesh.reserve` keeps part of this computer's model for a session that leads others' work.

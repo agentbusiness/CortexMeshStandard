@@ -10,7 +10,7 @@
 //! ([`crate::Host::call_stream`]) and nothing else.
 //!
 //! Mesh-level requests on the same streams: `mesh.card.push` (a member's card), `mesh.log.push`
-//! (the membership log), `mesh.provides {category}` (the methods a category's plugin serves here),
+//! (the membership log), `mesh.reached` (the members connected here: [`crate::reach`]), `mesh.provides {category}` (the methods a category's plugin serves here),
 //! `mesh.events {prefixes}` (a stream of the frame's events with those prefixes, as items),
 //! `mesh.window.ticket` (this frame's token), `mesh.window` (the rest of the stream is one
 //! connection of the member's window to this frame: [`crate::projects`]), `mesh.model.claim |
@@ -38,7 +38,7 @@ use crate::members::Entry;
 use crate::pairing;
 use crate::service::Mesh;
 use cortex_protocol::codec::{read_message, write_message};
-use cortex_protocol::contracts::mesh::{Card, alpns, topics};
+use cortex_protocol::contracts::mesh::{Card, alpns, answers, topics};
 use cortex_protocol::contracts::now_ms;
 use cortex_protocol::{Message, RpcError, codes};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -206,7 +206,7 @@ impl ProtocolHandler for PairHandler {
                 let mesh = self.0.clone();
                 tokio::spawn(async move {
                     mesh.push_log().await;
-                    mesh.dial_all().await;
+                    mesh.reach_all();
                 });
             }
             Err(reason) => {
@@ -269,6 +269,12 @@ async fn serve_stream(mesh: Arc<Mesh>, node: String, mut send: SendStream, mut r
                 tokio::spawn(async move { mesh.push_log().await });
             }
         }
+        crate::reach::REACHED => {
+            // An app on this machine only, not in this network's log, is told nothing of it.
+            let nodes = if mesh.local_only(&node) { Vec::new() } else { mesh.reached() };
+            let message = answer(Ok(json!({"nodes": nodes})));
+            write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
+        }
         "mesh.provides" => {
             let category = params.get("category").and_then(Value::as_str).unwrap_or("").to_owned();
             let provides = mesh.provides(&category).await;
@@ -282,12 +288,14 @@ async fn serve_stream(mesh: Arc<Mesh>, node: String, mut send: SendStream, mut r
             let since = params.get("since_ms").and_then(Value::as_u64).unwrap_or_else(now_ms);
             let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
             let tokens = params.get("tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+            // A person waits for it there; a member from before this says nothing: background work.
+            let foreground = params.get("foreground").and_then(Value::as_bool).unwrap_or(false);
             let tag = params.get("tag").and_then(Value::as_str).filter(|tag| !tag.is_empty()).unwrap_or(&mesh.config.default_tag).to_owned();
             // The model the claim is for (its card's `plugin`); none named: the first for the tag.
             let named = params.get("plugin").and_then(Value::as_str).unwrap_or("").to_owned();
             let served = if mesh.lends() { mesh.local_serves(&named, &tag).await } else { None };
             let Some(plugin) = served else {
-                let message = answer(Ok(json!({"granted": false})));
+                let message = answer(Ok(json!({"granted": false, "reason": answers::NOT_SERVED})));
                 write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
                 return Ok(());
             };
@@ -307,10 +315,10 @@ async fn serve_stream(mesh: Arc<Mesh>, node: String, mut send: SendStream, mut r
                     }
                 })
             };
-            let granted = mesh.lend(&node, &session, &plugin, since, false, tokens, wait, withdrawn.clone()).await;
+            let lent = mesh.lend(&node, &session, &plugin, since, foreground, tokens, wait, withdrawn.clone()).await;
             watcher.abort();
-            let message = answer(Ok(json!({"granted": granted})));
-            if write_message(&mut send, &message).await.is_err() && granted {
+            let message = answer(Ok(json!({"granted": lent.is_ok(), "reason": lent.err().unwrap_or(answers::GRANTED)})));
+            if write_message(&mut send, &message).await.is_err() && lent.is_ok() {
                 mesh.give_back(&node, &session);
             }
         }
@@ -582,7 +590,7 @@ impl Mesh {
         let mesh = self.clone();
         tokio::spawn(async move {
             mesh.refresh_local();
-            mesh.dial_all().await;
+            mesh.reach_all();
             loop {
                 let (steady, wall) = (std::time::Instant::now(), now_ms());
                 tokio::time::sleep(ROUND).await;
@@ -596,7 +604,10 @@ impl Mesh {
                 }
                 mesh.load_changed();
                 mesh.refresh_local();
-                mesh.dial_all().await;
+                mesh.reach_due();
+                let asking = mesh.clone();
+                tokio::spawn(async move { asking.ask_reached().await });
+                mesh.store_heard();
                 mesh.sync_machine().await;
                 mesh.hand_over().await;
                 mesh.keep_gateway().await;
@@ -624,8 +635,8 @@ impl Mesh {
 
     /// Reach the members again at once, after this computer woke, its screen was unlocked or its
     /// network changed: the endpoint looks at its network again, a connection nothing was heard on
-    /// for [`SILENT`] is closed (it would stop [`Mesh::dial_all`] dialing its member), every member
-    /// not connected is dialed and the card goes to every connected one. The app calls it when it
+    /// for [`SILENT`] is closed (it would keep its member from being dialed), the members
+    /// not connected are dialed, the ones heard last first ([`Mesh::reach_all`]), and the card goes to every connected one. The app calls it when it
     /// learns of a wake; the mesh's own round calls it when its clocks show the computer slept.
     pub async fn wake(self: &Arc<Self>) {
         if let Some(endpoint) = self.endpoint.get() {
@@ -635,7 +646,7 @@ impl Mesh {
             connection.close(0u32.into(), b"silent");
             self.disconnected(&node, &connection);
         }
-        self.dial_all().await;
+        self.reach_all();
         self.push_card().await;
     }
 
@@ -663,18 +674,6 @@ impl Mesh {
             }
         }
         silent
-    }
-
-    /// Dial every member not connected now.
-    pub async fn dial_all(self: &Arc<Self>) {
-        let members = self.members();
-        for (node, member) in members {
-            if node == self.me.hex() || self.connection(&node).is_some() {
-                continue;
-            }
-            let mesh = self.clone();
-            tokio::spawn(async move { mesh.dial(&member).await });
-        }
     }
 
     /// Connect to one member (its requests are then served on the connection in the background);
@@ -904,7 +903,7 @@ impl Mesh {
         // members of a network linked in by this join hear of it now.
         self.sync_machine().await;
         self.push_log().await;
-        self.dial_all().await;
+        self.reach_all();
         Ok(())
     }
 }

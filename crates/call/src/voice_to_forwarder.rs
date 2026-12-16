@@ -10,7 +10,7 @@ pub(super) fn voice_to_forwarder(state: &mut HubState, place: u8, number: u16, p
     let Some(forward) = state.forward.as_mut().filter(|forward| !forward.to.is_empty()) else { return };
     let waiting = forward.link.datagram_room.saturating_sub(forward.connection.datagram_send_buffer_space());
     if waiting > FORWARD_VOICE_WAITING_MOST {
-        forward.link.voice_held += 1;
+        forward.link.voice_held = true;
         forward.link.voice_skipped += 1;
         return;
     }

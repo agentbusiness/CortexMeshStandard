@@ -139,10 +139,10 @@ pub fn for_model(plugin: &str) -> Value {
 const GAUGES_EVERY_MS: u64 = 600_000;
 
 /// The card's gauges: what moves all the time and decides nothing at once (free memory,
-/// a model's measured speed, the GPUs and serving figures an app adds). They travel with every push, but a
+/// a model's measured speeds and load time, the GPUs and serving figures an app adds). They travel with every push, but a
 /// change of theirs alone pushes the card only once per [`GAUGES_EVERY_MS`].
 const GAUGES: [&str; 3] = ["free_memory_bytes", "gpus", "serving"];
-const MODEL_GAUGES: [&str; 1] = ["tok_s"];
+const MODEL_GAUGES: [&str; 3] = ["tok_s", "prefill_tok_s", "load_ms"];
 
 /// What a card says, to tell whether it changed: everything but the moment it was built and its
 /// gauges, with the gauges' period in their place so that they reach the members now and then.
@@ -170,6 +170,14 @@ fn foreground(slots: &SlotsResult) -> u32 {
     slots.slots.iter().filter(|slot| slot.busy && slot.priority == Some(Priority::Foreground)).count() as u32
 }
 
+/// The model's measured speeds and load time, as its slots carry them (0: not measured).
+fn speeds(model: &mut ModelCard, metrics: Option<&LiveMetrics>) {
+    let Some(metrics) = metrics else { return };
+    model.tok_s = metrics.decode_tps_per_stream;
+    model.prefill_tok_s = metrics.prefill_tps;
+    model.load_ms = metrics.load_ms;
+}
+
 /// The model's load now: busy slots, those a person waits for, the queue. A model that answers no
 /// `model.slots` (one an app adds itself) keeps what its card says.
 pub async fn refresh_load(ctx: &Ctx, model: &mut ModelCard) {
@@ -178,6 +186,7 @@ pub async fn refresh_load(ctx: &Ctx, model: &mut ModelCard) {
         model.busy_foreground = foreground(&slots);
         model.queued = slots.queued;
         model.loaded = slots.loaded;
+        speeds(model, slots.metrics.as_ref());
     }
 }
 
@@ -214,10 +223,7 @@ pub async fn build(ctx: &Ctx, config: &Config, node: &str, name: &str) -> Card {
     let mut models = Vec::new();
     for (plugin, info) in local_models_of(ctx, &plugins).await {
         let slots: Option<SlotsResult> = get(ctx, model::methods::SLOTS, for_model(&plugin)).await;
-        // The slots carry the model's recent throughput; `model.metrics` is optional and most
-        // models do not answer it (seen: tens of thousands of refused calls a day).
-        let metrics: Option<LiveMetrics> = slots.as_ref().and_then(|slots| slots.metrics.clone());
-        models.push(ModelCard {
+        let mut card = ModelCard {
             plugin,
             model_id: info.model_id,
             variant: info.variant,
@@ -229,10 +235,13 @@ pub async fn build(ctx: &Ctx, config: &Config, node: &str, name: &str) -> Card {
             slots_busy: slots.as_ref().map(|slots| slots.busy).unwrap_or(0),
             busy_foreground: slots.as_ref().map(foreground).unwrap_or(0),
             queued: slots.as_ref().map(|slots| slots.queued).unwrap_or(0),
-            tok_s: metrics.map(|metrics| metrics.decode_tps_per_stream).unwrap_or(0.0),
             loaded: slots.as_ref().is_some_and(|slots| slots.loaded),
             ..ModelCard::default()
-        });
+        };
+        // The slots carry the model's recent throughput; `model.metrics` is optional and most
+        // models do not answer it (seen: tens of thousands of refused calls a day).
+        speeds(&mut card, slots.as_ref().and_then(|slots| slots.metrics.as_ref()));
+        models.push(card);
     }
     let sessions: Vec<Session> =
         get::<Value>(ctx, frame::methods::SESSION_LIST, json!({})).await.and_then(|v| serde_json::from_value(v.get("sessions").cloned().unwrap_or(Value::Null)).ok()).unwrap_or_default();

@@ -35,8 +35,8 @@ pub(super) fn forward_unopened(state: &mut HubState, slot: u16, node: Option<&st
                 peer.key_asked = Some(now);
             }
         }
-        // Nothing to ask: the connection to that computer is dialled by `connect_peers`, and its
-        // keys come with it.
+        // Nothing to ask: the forwarder lists that computer, so `connect_peers` dials it, and its
+        // keys come with the connection.
         Unopened::NoPeer => {}
     }
 }

@@ -4,12 +4,14 @@ use cortex_call::ForwardLine;
 use iroh::endpoint::Connection;
 use tokio::sync::mpsc;
 
+use crate::downlink::Downlink;
 use crate::join_room::join_room;
 use crate::leave_room::leave_room;
 use crate::read_control::read_control;
 use crate::read_line::read_line;
 use crate::read_videos::read_videos;
 use crate::read_voice::read_voice;
+use crate::watch_down::watch_down;
 use crate::write_lines::write_lines;
 use crate::{Forwarder, LONGEST_ROOM};
 
@@ -38,8 +40,10 @@ pub(crate) async fn serve_member(forwarder: Arc<Forwarder>, connection: Connecti
     let short = &room[..room.floor_char_boundary(10)];
     let (lines, receiver) = mpsc::channel(LINES_QUEUE);
     let writer = tokio::spawn(write_lines(send, receiver));
-    let (shared, epoch, sending) = join_room(&forwarder, &room, node, &connection, lines);
+    let down = Arc::new(Downlink::new());
+    let (shared, epoch, sending) = join_room(&forwarder, &room, node, &connection, down.clone(), lines);
     tracing::info!(node = %node.fmt_short(), room = short, "a computer joined a call's forwarding");
+    let watch = tokio::spawn(watch_down(connection.clone(), down));
     let voice = tokio::spawn(read_voice(sending.clone(), connection.clone()));
     let videos = tokio::spawn(read_videos(sending, connection.clone()));
     tokio::select! {
@@ -47,6 +51,7 @@ pub(crate) async fn serve_member(forwarder: Arc<Forwarder>, connection: Connecti
         _ = connection.closed() => {}
     }
     connection.close(0u32.into(), b"left");
+    watch.abort();
     voice.abort();
     videos.abort();
     writer.abort();

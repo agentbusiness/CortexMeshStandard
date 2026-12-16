@@ -28,8 +28,18 @@ struct LineWaiting<T> {
     /// Each frame with the number of its group.
     frames: VecDeque<(T, u64)>,
     group: u64,
+    /// The group being written is given up ([`line_drop`]).
+    dropped: bool,
     /// The holder dropped its end, or the writer stopped.
     closed: bool,
+}
+
+/// What a writer does next.
+pub enum LineNext<T> {
+    /// Write this frame, of the group with this number.
+    Frame(T, u64),
+    /// Reset the stream: nothing more of its group is sent ([`line_drop`]).
+    Drop,
 }
 
 /// What became of a frame put in a [`VideoLine`].
@@ -63,7 +73,7 @@ impl<T> VideoLine<T> {
 
 /// An empty [`VideoLine`], for a writer that has not started yet.
 pub fn new_line<T>() -> Arc<VideoLine<T>> {
-    Arc::new(VideoLine { waiting: Mutex::new(LineWaiting { frames: VecDeque::new(), group: 0, closed: false }), put: Notify::new(), fresh: Notify::new() })
+    Arc::new(VideoLine { waiting: Mutex::new(LineWaiting { frames: VecDeque::new(), group: 0, dropped: false, closed: false }), put: Notify::new(), fresh: Notify::new() })
 }
 
 /// Puts one frame in `line`. A key frame is always taken: what waits of the old group is dropped
@@ -90,17 +100,33 @@ pub fn line_put<T>(line: &VideoLine<T>, frame: T, key: bool) -> LinePut {
     LinePut::Taken
 }
 
-/// The next frame of `line` with the number of its group, waiting for one; `None` once the line
-/// is closed (whatever still waits then is of no use).
-pub async fn line_take<T>(line: &VideoLine<T>) -> Option<(T, u64)> {
+/// Gives up the group being sent: what waits of it is dropped, the writer leaves what it is
+/// writing and resets the stream, so nothing of it stands before the voice. The next frame put in
+/// must be a key frame.
+pub fn line_drop<T>(line: &VideoLine<T>) {
+    let mut waiting = lock(&line.waiting);
+    waiting.frames.clear();
+    waiting.group += 1;
+    waiting.dropped = true;
+    drop(waiting);
+    line.fresh.notify_one();
+    line.put.notify_one();
+}
+
+/// What the writer of `line` does next, waiting for it; `None` once the line is closed (whatever
+/// still waits then is of no use).
+pub async fn line_take<T>(line: &VideoLine<T>) -> Option<LineNext<T>> {
     loop {
         {
             let mut waiting = lock(&line.waiting);
             if waiting.closed {
                 return None;
             }
-            if let Some(next) = waiting.frames.pop_front() {
-                return Some(next);
+            if std::mem::take(&mut waiting.dropped) {
+                return Some(LineNext::Drop);
+            }
+            if let Some((frame, group)) = waiting.frames.pop_front() {
+                return Some(LineNext::Frame(frame, group));
             }
         }
         line.put.notified().await;

@@ -41,16 +41,24 @@ Its other settings come from the environment:
 | `FORWARDER_ALLOW` | the ids of the only computers it serves, with commas between them; empty: any; an id that is not one stops it from starting |
 
 - **It cannot listen in.** Each computer seals its voice and video under a key it makes for the
-  call and tells only the other computers in the call, on the checked connections between them.
+  call and tells only the other computers in the call, on the checked connections between them (or
+  sealed between the two, where it carries them).
   The forwarder never has a key.
 - **It cannot put words in anyone's mouth.** Every packet and frame is signed with a second key
   of that computer for the call; the others check each one. Whatever the forwarder, or anyone
   else, changed or made up is passed by.
+- **It carries what two computers have to say when they cannot connect to each other**
+  (`docs/calls.md`, *The carried way*), sealed between the two under keys signed with their mesh
+  keys: it hands a line only to a computer in the same call, with the sender as its own connection
+  authenticated it.
 - **It knows no rooms and no participants.** A call's room on the forwarder is named by a digest
   only the computers of the room's members can work out. It sees which computers are connected to
   it, and how much they send.
 - **Nothing is limited** but what protects a listener: a computer whose path already has voice
-  waiting is not sent more voice, and one that cannot take the video is sent fewer layers. A key
+  waiting is not sent more voice. What a computer is sent of everyone's pictures follows what its
+  own path takes, by the same rule as in the app (`docs/calls.md`, *Voice goes first*): the highest
+  temporal layer that fits, and no pictures at all while much waits on its path. Its
+  senders are asked for a key frame when pictures go again. A key
   frame always goes ahead of what is left of the old group, and the old stream is dropped even
   mid-frame; when a group breaks on its way to a computer the sender is asked for a key frame
   (`keyframe {place, kind}` on its control stream, spaced out 1 s doubling to 8 s while that

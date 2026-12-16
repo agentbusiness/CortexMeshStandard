@@ -16,10 +16,13 @@ pub(super) fn close_hub(mut state: HubState) {
         }
     }
     for peer in state.peers.values() {
-        peer.connection.close(0u32.into(), b"left the call");
+        peer.way.close(0, b"left the call");
     }
     if let Some(forward) = state.forward.take() {
         forward.connection.close(0u32.into(), b"left the call");
+    }
+    if let Some(mesh) = state.calls.rooms.mesh() {
+        mesh.spare_line(false);
     }
     state.happened(Event::Closed);
 }

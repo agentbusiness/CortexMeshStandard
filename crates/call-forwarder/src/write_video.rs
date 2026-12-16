@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytes::{BufMut, BytesMut};
 use iroh::endpoint::{Connection, SendStream};
 
-use cortex_call::{VideoLine, line_take, write_fresh};
+use cortex_call::{LineNext, VideoLine, line_take, write_fresh};
 
 use crate::Frame;
 
@@ -15,7 +15,13 @@ use crate::Frame;
 pub(crate) async fn write_video(connection: Connection, kind: u8, slot: u16, place: u8, line: Arc<VideoLine<Frame>>) {
     let mut stream: Option<SendStream> = None;
     let mut group = 0;
-    while let Some((frame, at)) = line_take(&line).await {
+    while let Some(next) = line_take(&line).await {
+        let LineNext::Frame(frame, at) = next else {
+            if let Some(mut old) = stream.take() {
+                let _ = old.reset(0u32.into());
+            }
+            continue;
+        };
         if frame.key {
             if let Some(mut old) = stream.take() {
                 let _ = old.reset(0u32.into());

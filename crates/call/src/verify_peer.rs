@@ -13,7 +13,7 @@ pub(super) async fn verify_peer(calls: &Calls, node: &str, room: &str, participa
         tracing::info!(node = short, room, "a computer in a call named nobody yet; it is asked again");
         return false;
     }
-    let proven = match calls.rooms.proven(node.to_string(), proofs.to_vec()).await {
+    let proven = match calls.rooms.proven(room.to_string(), node.to_string(), proofs.to_vec()).await {
         Ok(proven) => proven,
         Err(error) => {
             tracing::warn!(%error, "a computer in a call could not be checked");

@@ -1,5 +1,62 @@
 # Changelog
 
+## 2.6.0
+
+Everyone in a call sees everyone, whatever each pair of computers knows of the other or can reach.
+
+- **Two computers in a call that never heard of each other are connected** (`cortex-call`). A
+  computer now also dials the computers the forwarder lists in the call, not only those the app
+  shows in it. Before, when what the app says of who is in a call was lost both ways between two
+  computers, neither dialled: everyone else saw both of them, and they never saw or heard each
+  other. One of the two on this version is enough.
+- **A computer joins the forwarder as soon as someone is in the call on it** (`cortex-call`), not
+  once it reached another computer: one that reached nobody was listed nowhere.
+- **Two computers that cannot connect to each other are carried by the forwarder** (`cortex-call`,
+  `cortex-call-forwarder`; `docs/calls.md`, *The carried way*). Their hellos, the check, the media
+  keys and every control line go through it, sealed end to end under keys the two agree on and sign
+  with their mesh keys; voice and video go through it as in a large call. They are dialled on, and
+  a connection replaces it. Both computers and the forwarder must be on this version.
+- **New on the forwarder's wire**: `carry {node, line}`. Earlier builds and forwarders skip it, so
+  mixed versions keep working as before.
+- **`Rooms::proofs` and `Rooms::proven` are told the room** (breaking for an app that has calls), so
+  an app can show, and check, more than who a computer speaks for: an invitation into that call.
+- What an app must do: take the room in those two methods, and redeploy its forwarder binary.
+- **The voice goes before the pictures on a weak line** (`cortex-call`, `cortex-call-forwarder`;
+  `docs/calls.md`, *Voice goes first*). Pictures start at 400 kbit/s and grow only while the path
+  shows no waiting; they shrink as soon as something waits and stop while much does. Before, they
+  started at 4.5 Mbit/s and were spared from 800 ms or 8 % loss on, when the voice was already
+  seconds late. Over a path of 250 kbit/s, voice in time went from 33 % to 96 %; at 800 kbit/s, from
+  61 % to 100 %.
+- **The forwarder sends each computer what its own path takes**, by the same rule.
+- **`pressure` carries `bitrate`**, for a client's camera and screen together. `level` stays.
+- **What calling members that are away costs no longer grows with how many there are**
+  (`cortex-mesh`; `docs/discovery.md`, *Members that are away*). Before, every member not connected
+  was dialled every 15 s by every app. During a call (`Mesh::spare_line`) only members heard of in
+  the last ten minutes are.
+- **New on the wire**: `mesh.reached {}` answers `{nodes}`. A new setting, `mesh.heard`.
+- What an app must do: one whose store names the mesh's settings one by one keeps `mesh.heard`; an
+  app that has calls sends its pictures at `pressure.bitrate`, and redeploys its forwarder binary.
+- **A borrower's person goes before background work** (`cortex-mesh`). `mesh.model.claim` carries
+  `foreground`; the lender's line takes the calls a person waits for first, and after each one that
+  went before a waiting background call, the oldest of those. A member on an earlier version says
+  nothing and counts as background, as before; an earlier lender skips the field.
+- **A person's call leaves a full own model.** `SlotsResult.in_arrival_order`: an engine that does
+  not put a person's request first says so, and a person's claim then needs a free slot, or goes to
+  the next computer. A model that does not say it keeps today's rule.
+- **Two uses asked for in the same moment no longer share one free slot**: whether a model has
+  room and the use it gives are one step.
+- **Waiting claims look again when lending here is switched** (`mesh.lend`).
+- **What a claim knew and why it chose**: `Placement.reason`, `waited_ms` and `candidates`
+  (`Candidate`, each with its `answer`); the order is one function, `claims::order`, the line's next
+  is `claims::next_turn`, and `Mesh::candidates` lists a claim's models without claiming.
+- `ModelCard.prefill_tok_s` and `load_ms`, `LiveMetrics.load_ms`, `Usage.load_ms`: 0 when not
+  measured.
+- `Mesh::lend` answers `Result<(), &str>`: the reason when it did not lend.
+- What an app must do: every field on the wire is optional and older members read and are read as
+  before. An app that writes out `SlotsResult`, `Usage`, `LiveMetrics`, `ModelCard` or `Placement`
+  in full adds the new fields (`SlotsResult` now has a `Default`), and an app whose engine answers
+  in arrival order sets `in_arrival_order`.
+
 ## 2.5.0
 
 - **Forwarded media that cannot be opened is asked for again** (`cortex-call`). A computer that

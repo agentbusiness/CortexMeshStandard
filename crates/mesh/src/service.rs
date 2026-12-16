@@ -179,6 +179,10 @@ pub struct Mesh {
     /// What was last heard on each member's connection ([`crate::net::Heard`]), for
     /// [`Mesh::wake`] to tell a connection that went silent while this computer slept.
     pub(crate) heard: Mutex<HashMap<String, crate::net::Heard>>,
+    /// Which members that are away are dialed, and when ([`crate::reach`]).
+    pub(crate) reach: Mutex<crate::reach::Reach>,
+    /// The calls this computer is in ([`Mesh::spare_line`]).
+    pub(crate) spared: std::sync::atomic::AtomicU32,
     pub endpoint: OnceLock<Endpoint>,
     pub router: OnceLock<Router>,
     pub mdns: OnceLock<MdnsAddressLookup>,
@@ -264,6 +268,8 @@ impl Mesh {
             sent_cards: Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
             heard: Mutex::new(HashMap::new()),
+            reach: Mutex::new(crate::reach::Reach::default()),
+            spared: std::sync::atomic::AtomicU32::new(0),
             endpoint: OnceLock::new(),
             router: OnceLock::new(),
             mdns: OnceLock::new(),
@@ -325,7 +331,7 @@ impl Mesh {
                 Err(error) => tracing::warn!(error = %error.message, "the shares could not be read; nothing is shared until the mesh starts again"),
             }
             mesh.sync_machine().await;
-            mesh.dial_all().await;
+            mesh.reach_all();
         });
     }
 
@@ -341,6 +347,7 @@ impl Mesh {
         }
         let members = log.members().len();
         *lock(&self.log) = log;
+        self.heard_loaded(loaded.heard);
         tracing::info!(members, "the membership was read from the store");
         self.loaded.send_replace(true);
         self.save_log();
@@ -673,6 +680,7 @@ impl Mesh {
 
     pub fn connected(&self, node: &str, connection: Connection) {
         lock(&self.conns).insert(node.to_owned(), connection);
+        self.heard_now(node);
         self.models_changed();
         self.notify("peers");
     }
@@ -682,6 +690,7 @@ impl Mesh {
         if conns.get(node).is_some_and(|current| current.stable_id() == connection.stable_id()) {
             conns.remove(node);
             drop(conns);
+            self.heard_now(node);
             lock(&self.event_subs).retain(|sub| sub.node != node);
             lock(&self.sent_cards).remove(node);
             self.stop_listening(node);
@@ -1164,6 +1173,8 @@ impl Mesh {
                 self.lend.store(params.lend, Ordering::SeqCst);
                 self.write(Write::Setting(store::LEND_SETTING, json!(params.lend)));
                 *lock(&self.my_card) = None;
+                // This computer's own waiting claims see its models again, or no longer.
+                self.models_changed();
                 self.notify("members");
                 to_value(&self.status())
             }

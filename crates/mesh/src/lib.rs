@@ -30,6 +30,7 @@ pub mod pairing;
 pub mod person;
 pub mod place;
 pub mod projects;
+mod reach;
 pub mod service;
 pub mod services;
 pub mod shares;

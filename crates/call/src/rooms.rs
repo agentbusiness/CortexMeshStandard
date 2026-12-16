@@ -25,16 +25,17 @@ pub trait Rooms: Send + Sync + 'static {
     /// await: an answer from what the app holds in memory.
     fn present(&self, room: &str, call: &str) -> Vec<Present>;
 
-    /// This computer's statements that it speaks for the participants it is in calls for, as
-    /// [`Rooms::proven`] on another computer reads them. Sent with every hello and every change of
-    /// who is in a call here.
-    fn proofs(&self) -> BoxFuture<'static, Result<Vec<Value>, String>>;
+    /// This computer's statements that it speaks for the participants it is in the call of `room`
+    /// for, as [`Rooms::proven`] on another computer reads them, with whatever else shows that
+    /// they belong in it. Sent with every hello and every change of who is in the call here.
+    fn proofs(&self, room: String) -> BoxFuture<'static, Result<Vec<Value>, String>>;
 
     /// The participants the computer `node` (as the mesh authenticated it) proved it speaks for
-    /// with `proofs`.
-    fn proven(&self, node: String, proofs: Vec<Value>) -> BoxFuture<'static, Result<BTreeSet<String>, String>>;
+    /// with `proofs`, shown for the call of `room`. Asked before [`Rooms::members`].
+    fn proven(&self, room: String, node: String, proofs: Vec<Value>) -> BoxFuture<'static, Result<BTreeSet<String>, String>>;
 
-    /// The members of `room` now; empty when there is no such room here.
+    /// Who may be in the call of `room` now: its members, and whoever else the app lets in. Empty
+    /// when there is no such room here.
     fn members(&self, room: String) -> BoxFuture<'static, Result<BTreeSet<String>, String>>;
 
     /// How seats show each participant the app knows, by its key for them.

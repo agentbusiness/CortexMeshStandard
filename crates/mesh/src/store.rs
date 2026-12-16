@@ -65,6 +65,8 @@ pub const MEMBERS_TOPIC: &str = "mesh.members";
 pub const NAME_SETTING: &str = "mesh.name";
 pub const LEND_SETTING: &str = "mesh.lend";
 pub const REFUSED_SETTING: &str = "mesh.refused";
+/// When each member was last connected, ms, by node ([`crate::reach`]).
+pub const HEARD_SETTING: &str = "mesh.heard";
 
 /// The membership stream is kept as long as the store keeps anything.
 const MEMBERS_DAYS: u32 = 3650;
@@ -103,6 +105,8 @@ pub struct Loaded {
     pub lend: bool,
     /// Members switched off; every other member may work here.
     pub refused: Vec<String>,
+    /// When each member was last connected, ms.
+    pub heard: std::collections::HashMap<String, u64>,
     /// The log as the stream replays (before validation: what the stream holds).
     pub entries: Vec<Entry>,
 }
@@ -145,6 +149,7 @@ pub async fn load(call: &Ctx, home: &Path) -> Result<Loaded, RpcError> {
         }
     };
     let refused: Vec<String> = get_setting(call, REFUSED_SETTING).await?.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+    let heard = get_setting(call, HEARD_SETTING).await?.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
     // Sharing has no switches any more: an earlier version's file of them goes.
     remove(&dir.join("shares.json"));
 
@@ -172,7 +177,7 @@ pub async fn load(call: &Ctx, home: &Path) -> Result<Loaded, RpcError> {
     // The folder of earlier versions goes once it is empty.
     let _ = std::fs::remove_dir(&dir);
 
-    Ok(Loaded { machine, name, lend, refused, entries })
+    Ok(Loaded { machine, name, lend, refused, heard, entries })
 }
 
 fn remove(file: &Path) {

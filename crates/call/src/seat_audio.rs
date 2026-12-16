@@ -53,15 +53,17 @@ pub(super) fn seat_audio(state: &mut HubState, who: &str, pcm: &[u8]) {
     datagram.put_slice(&packet[..written]);
     let datagram = datagram.freeze();
     for peer in state.peers.values_mut().filter(|peer| !peer.forwarded) {
+        // One the forwarder carries has no path of its own: it is reached once its keys came.
+        let Some(connection) = peer.way.direct() else { continue };
         // Voice already waiting for this path: this packet would only be late. It is left out,
         // and the next one that goes carries it again in its redundancy.
-        let waiting = peer.link.datagram_room.saturating_sub(peer.connection.datagram_send_buffer_space());
+        let waiting = peer.link.datagram_room.saturating_sub(connection.datagram_send_buffer_space());
         if waiting > VOICE_WAITING_MOST {
-            peer.link.voice_held += 1;
+            peer.link.voice_held = true;
             peer.link.voice_skipped += 1;
             continue;
         }
-        match peer.connection.send_datagram(datagram.clone()) {
+        match connection.send_datagram(datagram.clone()) {
             Ok(()) => peer.link.voice_sent += 1,
             Err(_) => peer.link.voice_refused += 1,
         }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytes::{BufMut, BytesMut};
 use cortex_mesh::live::{Connection, SendStream};
 
-use super::{VideoLine, VideoPacket, line_take, write_fresh};
+use super::{LineNext, VideoLine, VideoPacket, line_take, write_fresh};
 
 /// Writes one participant's video (their camera, or their shared screen) to one peer: each key frame
 /// opens a new stream (the old one is reset, its frames are of no use any more), headed
@@ -15,7 +15,13 @@ use super::{VideoLine, VideoPacket, line_take, write_fresh};
 pub(super) async fn write_video(connection: Connection, line: Arc<VideoLine<VideoPacket>>) {
     let mut stream: Option<SendStream> = None;
     let mut group = 0;
-    while let Some((packet, at)) = line_take(&line).await {
+    while let Some(next) = line_take(&line).await {
+        let LineNext::Frame(packet, at) = next else {
+            if let Some(mut old) = stream.take() {
+                let _ = old.reset(0u32.into());
+            }
+            continue;
+        };
         if packet.key {
             if let Some(mut old) = stream.take() {
                 let _ = old.reset(0u32.into());

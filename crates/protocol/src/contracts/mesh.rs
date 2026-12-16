@@ -653,6 +653,12 @@ pub struct ModelCard {
     /// Measured decode speed, tokens per second (0 when not measured yet).
     #[serde(default)]
     pub tok_s: f64,
+    /// Measured prompt reading speed, tokens per second (0 when not measured yet).
+    #[serde(default)]
+    pub prefill_tok_s: f64,
+    /// How long the model took to load the last time it did, milliseconds (0 when not measured yet).
+    #[serde(default)]
+    pub load_ms: f64,
     /// The model is in memory now ([`crate::contracts::model::SlotsResult::loaded`]).
     #[serde(default)]
     pub loaded: bool,
@@ -906,8 +912,10 @@ pub struct ClaimParams {
     /// counts when it has one of them, and a better-ranked tag wins before the other rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    /// A person waits for this use (a chat turn); on its own computer it does not wait for agent
-    /// work, which the engine puts behind it.
+    /// A person waits for this use (a chat turn): it goes before the uses nobody waits for, on this
+    /// computer and on a member's, and after each one that went before a waiting one the oldest of
+    /// those is next. On its own computer it does not wait for agent work at all when the engine
+    /// puts that behind it ([`crate::contracts::model::SlotsResult::in_arrival_order`]).
     #[serde(default)]
     pub foreground: bool,
     /// Wait until a model is free (the default). false: only a model free now (a prompt warm-up
@@ -964,6 +972,90 @@ pub struct Placement {
     /// `remote`.
     #[serde(default)]
     pub tier: String,
+    /// Why this model: `free` (the first in the claim's order that granted at once) | `turn` (none
+    /// was free; this one was the first whose line came to the claim). Empty when none granted.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// How long the claim waited until it was granted, milliseconds.
+    #[serde(default)]
+    pub waited_ms: u64,
+    /// The models the claim could use, in the order they were asked, with what was known of each
+    /// and what it answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
+}
+
+/// Why a model was placed where it is ([`Placement::reason`]).
+pub mod reasons {
+    pub const FREE: &str = "free";
+    pub const TURN: &str = "turn";
+}
+
+/// What a model answers to a claim ([`Candidate::answer`], and `reason` in the answer to
+/// `mesh.model.claim`; a member from before reasons says none).
+pub mod answers {
+    pub const GRANTED: &str = "granted";
+    /// No free slot, or no room in its context pool.
+    pub const FULL: &str = "full";
+    /// Other uses wait for it and are before this one.
+    pub const LINE: &str = "line";
+    /// The computer does not serve the model now.
+    pub const NOT_SERVED: &str = "not_served";
+    /// The computer did not answer.
+    pub const NO_ANSWER: &str = "no_answer";
+    /// The wait was withdrawn.
+    pub const WITHDRAWN: &str = "withdrawn";
+}
+
+/// One model a claim could use, as the claiming computer knew it when it asked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Candidate {
+    /// The computer (hex); empty: this one.
+    #[serde(default)]
+    pub node: String,
+    #[serde(default)]
+    pub name: String,
+    /// The model on that computer (its card's [`ModelCard::plugin`]).
+    #[serde(default)]
+    pub plugin: String,
+    #[serde(default)]
+    pub model_id: String,
+    /// The claim's tag this model has, and its place in the claim's list (0 best).
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub rank: u32,
+    /// How near it is: 0 this app's own model, 1 another app on this computer, 2 local network,
+    /// 3 remote.
+    #[serde(default)]
+    pub tier: u8,
+    /// The weights' size (0: not known).
+    #[serde(default)]
+    pub weights: u64,
+    /// Tokens one conversation may hold on it (0: not known).
+    #[serde(default)]
+    pub window: u32,
+    #[serde(default)]
+    pub slots: u32,
+    #[serde(default)]
+    pub busy: u32,
+    #[serde(default)]
+    pub queued: u32,
+    #[serde(default)]
+    pub loaded: bool,
+    /// [`ModelCard::tok_s`], [`ModelCard::prefill_tok_s`], [`ModelCard::load_ms`].
+    #[serde(default)]
+    pub tok_s: f64,
+    #[serde(default)]
+    pub prefill_tok_s: f64,
+    #[serde(default)]
+    pub load_ms: f64,
+    /// The session's last call ran on this computer: its prompt is cached there.
+    #[serde(default)]
+    pub cached: bool,
+    /// One of [`answers`]; empty: not asked (one before it granted), or it gave no reason.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
 }
 
 /// A shared service on a card: its name, version and methods (the full declaration, with

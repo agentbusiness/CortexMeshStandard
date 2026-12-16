@@ -12,7 +12,8 @@
 //! - **Control**, the first two-way stream, as lines of JSON ([`cortex_call::ForwardLine`]): the
 //!   computer joins a call by a name only the call's computers can work out, and says which
 //!   computers its media is for; the forwarder says who is in the call and the number each one's
-//!   media arrives under.
+//!   media arrives under. Two computers that cannot connect to each other have the lines they
+//!   need between them handed on here too (`ForwardLine::Carry`), sealed between the two.
 //! - **Voice**, one datagram per packet: `[0x01][place][counter u64][sealed][signature]` in,
 //!   `[0x01][sender u16][place][counter u64][sealed][signature]` out. A computer whose path has
 //!   voice waiting is not sent the packet: voice is never queued behind itself.
@@ -22,8 +23,12 @@
 //!   until the next key frame, which the sender is asked for at once (`ForwardLine::Keyframe`). A
 //!   key frame always goes ahead of what is left of the old group, and the old stream is dropped
 //!   even mid-frame ([`cortex_call::write_fresh`]): a slow computer is never behind by more than
-//!   one group.
+//!   one group. What a computer is sent of everyone's pictures follows what its path takes
+//!   ([`cortex_call::Pace`]), and stops while much waits on it, so its voice is on time.
 
+mod ask_key;
+mod carry;
+mod downlink;
 mod forward_frame;
 mod forward_voice;
 mod handler;
@@ -39,6 +44,7 @@ mod run;
 mod serve_member;
 mod settings;
 mod tell_members;
+mod watch_down;
 mod write_lines;
 mod write_video;
 
@@ -48,6 +54,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cortex_call::LineHandle;
+use downlink::Downlink;
 use iroh::PublicKey;
 use iroh::endpoint::Connection;
 use tokio::sync::mpsc;
@@ -81,6 +88,8 @@ pub(crate) struct Member {
     pub connection: Connection,
     /// The room for datagrams when none waits: what waits is this less the room now.
     pub datagram_room: usize,
+    /// What its path takes of the others' pictures.
+    pub down: Arc<Downlink>,
     /// The computers it named as its listeners.
     pub to: BTreeSet<PublicKey>,
     pub sending: Arc<Sending>,
@@ -108,6 +117,7 @@ pub(crate) struct Listener {
     pub epoch: u64,
     pub connection: Connection,
     pub datagram_room: usize,
+    pub down: Arc<Downlink>,
 }
 
 /// One kind of video at one place of a sender, on its way to one computer.
@@ -131,6 +141,8 @@ pub(crate) struct VideoOut {
     pub last_drop: Option<Instant>,
     /// A base-layer frame was left out: nothing more of this group is sent.
     pub broken: bool,
+    /// Nothing of it is sent while much waits on that computer's path.
+    pub stopped: bool,
 }
 
 /// One sealed video frame as it travels: `[length u32][layer][key][counter u64][sealed][signature]`.

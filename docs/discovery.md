@@ -47,10 +47,23 @@ elsewhere. Relays are what the app declares (its config's `relays`, else the app
 default); no public relay is used unless declared.
 
 A computer that wakes from sleep reaches its members again at once (`Mesh::wake`): it looks at its
-network again, closes the connections nothing was heard on for 10 seconds and dials every member
-not connected. The app calls it when it learns of a wake or an unlocked screen; the mesh's own
+network again, closes the connections nothing was heard on for 10 seconds and dials the members
+not connected (below). The app calls it when it learns of a wake or an unlocked screen; the mesh's own
 15-second round calls it when its wall clock ran more than 30 seconds ahead of its monotonic clock,
 which stands still while the computer sleeps.
+
+**Members that are away** (`reach.rs`). In a large network most members can be away at any moment,
+and the membership never says which will come back, so what calling them costs does not grow with
+how many there are. A member that does not answer is called again after 15 seconds, then 30, then
+60, doubling up to 10 minutes. Of those that are due, at most one unanswered call is made every 30
+seconds: to the member heard of most recently and, every other time, to the one not tried for
+longest, so every member is called again in the end. At the start, after a wake, a change of
+network or a join, the waits start over and up to 16 unanswered calls are made at once, at most
+every two minutes. Every member that answers makes room for the next call, so a network that is on is
+connected at once. A member that comes back does the same from its side, which is how it is usually
+reached. While some are away, one connected member is asked every ten minutes whom it reaches
+(`mesh.reached`, `{nodes}`; a member without it answers nothing), and those are called first. When
+each member was last connected is kept in the setting `mesh.heard`.
 
 | ALPN | Carries |
 |---|---|

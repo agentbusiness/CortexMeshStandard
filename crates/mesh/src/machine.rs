@@ -145,6 +145,6 @@ impl Mesh {
         self.save_log();
         self.notify("members");
         self.push_log().await;
-        self.dial_all().await;
+        self.reach_all();
     }
 }

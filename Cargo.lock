@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-call"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -614,10 +614,12 @@ dependencies = [
  "core-graphics",
  "cortex-mesh",
  "cortex-protocol",
+ "data-encoding",
  "hex",
  "iroh",
  "opusic-c",
  "rand 0.10.4",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -628,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-call-forwarder"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "bytes",
  "cortex-call",
@@ -641,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-local"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "libc",
  "serde",
@@ -651,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-mesh"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "cortex-local",
  "cortex-protocol",
@@ -678,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-model-kit"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "cortex-protocol",
  "minijinja",
@@ -691,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-protocol"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -704,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-sandbox-kit"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "cortex-local",
  "cortex-protocol",
@@ -716,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-service-kit"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "cortex-protocol",
  "serde",
@@ -727,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-shared-models"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "cortex-local",
  "tracing",
@@ -735,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-stats-kit"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "arrow-array",
  "arrow-json",

@@ -419,6 +419,9 @@ pub struct Usage {
     /// Time the request waited for a slot.
     #[serde(default)]
     pub queue_ms: f64,
+    /// Time the request waited for the model to load (0: it was in memory, or not measured).
+    #[serde(default)]
+    pub load_ms: f64,
     #[serde(default)]
     pub draft_accepted: u32,
     #[serde(default)]
@@ -467,7 +470,7 @@ pub struct SlotState {
     pub priority: Option<Priority>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct SlotsResult {
     pub slots: Vec<SlotState>,
     pub queued: u32,
@@ -493,6 +496,12 @@ pub struct SlotsResult {
     /// one (the cortex-network).
     #[serde(default)]
     pub loaded: bool,
+    /// The engine answers requests in the order they reach it and never puts a person's request
+    /// before one it already took. A person's claim then needs a free slot like any other, and
+    /// goes to the next model when there is none. false (and a model that does not say): the
+    /// engine lets a person's request go first, so a person's claim never waits for agent work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_arrival_order: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -518,6 +527,9 @@ pub struct LiveMetrics {
     /// Share of prompt tokens served from cache in the window.
     pub cache_hit_ratio: f64,
     pub mean_queue_ms: f64,
+    /// How long the model took to load the last time it did (0: not measured).
+    #[serde(default)]
+    pub load_ms: f64,
     #[serde(default)]
     pub hibernation: HibernationCost,
 }

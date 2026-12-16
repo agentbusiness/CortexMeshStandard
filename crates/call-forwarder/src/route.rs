@@ -21,7 +21,7 @@ pub(crate) fn route_member(room: &Room, member: &Member) {
     let listeners: Arc<[Listener]> = member
         .to
         .iter()
-        .filter_map(|node| room.members.get(node).map(|listener| Listener { node: *node, epoch: listener.epoch, connection: listener.connection.clone(), datagram_room: listener.datagram_room }))
+        .filter_map(|node| room.members.get(node).map(|listener| Listener { node: *node, epoch: listener.epoch, connection: listener.connection.clone(), datagram_room: listener.datagram_room, down: listener.down.clone() }))
         .collect();
     let mut paths = lock(&member.sending.paths);
     paths.outs.retain(|key, out| member.to.contains(&key.to) && room.members.get(&key.to).is_some_and(|listener| listener.epoch == out.epoch));

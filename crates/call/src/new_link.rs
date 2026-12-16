@@ -1,30 +1,24 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cortex_mesh::live::Connection;
 
-use super::Link;
+use super::{Link, PICTURES_MOST, PICTURES_START, Pace};
 
-/// How long a path that was sent less must stay untroubled before it is sent more again, to
-/// begin with.
-pub(super) const FIRST_RECOVER: Duration = Duration::from_secs(8);
-
-/// The path of a connection that has just come up: nothing known of it yet, everything sent.
-pub(super) fn new_link(connection: &Connection) -> Link {
-    let stats = connection.stats();
+/// The path of a connection that has just come up: nothing known of it yet, small pictures sent.
+/// For `None`, a computer the forwarder carries: it has no path of its own, and is shown as
+/// reached through a relay.
+pub(super) fn new_link(connection: Option<&Connection>) -> Link {
+    let stats = connection.map(Connection::stats);
     let now = Instant::now();
     Link {
-        path: String::new(),
+        path: if connection.is_some() { String::new() } else { "relay".to_string() },
         rtt_ms: 0,
         loss: 0,
-        sent_packets: stats.sent_packets,
-        lost_packets: stats.lost_packets,
-        datagram_room: connection.datagram_send_buffer_space(),
-        limit: 0,
-        limit_changed: now,
-        raised: None,
-        troubled: None,
-        recover: FIRST_RECOVER,
-        voice_held: 0,
+        sent_packets: stats.as_ref().map_or(0, |stats| stats.sent_packets),
+        lost_packets: stats.as_ref().map_or(0, |stats| stats.lost_packets),
+        datagram_room: connection.map_or(0, Connection::datagram_send_buffer_space),
+        pace: Pace::new(PICTURES_START, PICTURES_MOST, now),
+        voice_held: false,
         video_blocked: false,
         voice_sent: 0,
         voice_skipped: 0,

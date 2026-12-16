@@ -12,11 +12,14 @@ cortex-mesh.workspace = true
 cortex-protocol.workspace = true
 aes-gcm.workspace = true
 bytes.workspace = true
+data-encoding.workspace = true
 hex.workspace = true
 # The forwarder's address and a live connection's close reason.
 iroh.workspace = true
 opusic-c.workspace = true
 rand.workspace = true
+# The keys two computers agree on for what the forwarder carries between them.
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

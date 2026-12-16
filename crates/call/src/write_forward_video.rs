@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use cortex_mesh::live::{Connection, SendStream};
 
-use super::{ForwardPacket, VideoLine, line_take, write_fresh};
+use super::{ForwardPacket, LineNext, VideoLine, line_take, write_fresh};
 
 /// Writes one participant's sealed video (their camera, or their shared screen) to the forwarder:
 /// each key frame opens a new stream (the old one is reset), headed `[kind][place]`; each frame
@@ -12,7 +12,13 @@ use super::{ForwardPacket, VideoLine, line_take, write_fresh};
 pub(super) async fn write_forward_video(connection: Connection, line: Arc<VideoLine<ForwardPacket>>) {
     let mut stream: Option<SendStream> = None;
     let mut group = 0;
-    while let Some((packet, at)) = line_take(&line).await {
+    while let Some(next) = line_take(&line).await {
+        let LineNext::Frame(packet, at) = next else {
+            if let Some(mut old) = stream.take() {
+                let _ = old.reset(0u32.into());
+            }
+            continue;
+        };
         if packet.key {
             if let Some(mut old) = stream.take() {
                 let _ = old.reset(0u32.into());

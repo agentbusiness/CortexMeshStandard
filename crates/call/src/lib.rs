@@ -13,7 +13,8 @@
 //!   connection of the mesh (`cortex/live/1`). Of the two computers, the one whose key sorts lower
 //!   dials ([`dial_peer`]) and the other accepts ([`Calls::serve_live`]); the other dials too a
 //!   few seconds later when no connection came, since it may know of the call on the lower one's
-//!   computer while that one never heard of it here. Of two connections the lower one's dial
+//!   computer while that one never heard of it here. A computer the forwarder lists in the call is
+//!   dialled too when neither heard of the other ([`connect_peers`]). Of two connections the lower one's dial
 //!   stays. What a checked connection names is who is in the call there, also for the app's view
 //!   of the call ([`Event::Named`]), and a dial answered "not in this call" takes that computer's
 //!   participants out of it ([`peer_absent`]). Both check, before anything flows, that every
@@ -35,7 +36,8 @@
 //!   hands them on ([`route_peers`]). They leave sealed under a key of this computer's own for
 //!   the call and signed with another ([`seal_media`]); both are told to the other computers on
 //!   the checked connections between them, never to the forwarder, so it can neither open nor
-//!   make up anything ([`open_media`]).
+//!   make up anything ([`open_media`]). Two computers that cannot connect to each other at all
+//!   have that control stream through it too, sealed between the two ([`carry`]).
 //!
 //! The hub ends when nobody is in the call on this computer any more.
 //!
@@ -50,6 +52,16 @@ mod rooms;
 mod wire;
 
 mod ask_client_key;
+mod carry;
+mod carry_answer;
+mod carry_ended;
+mod carry_keys;
+mod carry_nonce;
+mod carry_offer;
+mod carry_offered;
+mod carry_open;
+mod carry_statement;
+mod carry_unreachable;
 mod client_audio;
 mod client_video;
 mod close_hub;
@@ -63,6 +75,7 @@ mod drop_asked;
 mod end_grant;
 mod flush_inputs;
 mod forward_audio;
+mod forward_carried;
 mod forward_down;
 mod forward_keyframe;
 mod forward_members;
@@ -78,6 +91,9 @@ mod new_link;
 mod new_sealer;
 mod open_hub;
 mod open_media;
+mod pace;
+mod pace_links;
+mod our_hello;
 mod our_participants_changed;
 mod peer_absent;
 mod peer_audio;
@@ -87,12 +103,15 @@ mod peer_key;
 mod peer_key_again;
 mod peer_keyframe;
 mod peer_large;
+mod peer_line;
 mod peer_of;
 mod peer_participants;
 mod peer_removed;
+mod peer_unreachable;
 mod peer_up;
 mod peer_video;
 mod post_grant;
+mod read_carried;
 mod read_control;
 mod read_datagrams;
 mod read_forward_group;
@@ -108,6 +127,7 @@ mod request_keyframes;
 mod room_changed;
 mod route_peers;
 mod run_hub;
+mod seal_carried;
 mod seal_media;
 mod seat;
 mod seat_audio;
@@ -129,11 +149,14 @@ mod send_senders;
 mod sender_index;
 mod serve_live;
 mod shown;
+mod start_carry;
 mod still_here;
+mod take_carried;
 mod take_seat;
 mod tell_client;
 mod tell_large;
 mod tell_links;
+mod tell_pace;
 mod tell_signal;
 mod verify_peer;
 mod video_to_forwarder;
@@ -142,6 +165,8 @@ mod voice_to_forwarder;
 mod watch_control;
 mod watch_link;
 mod watch_links;
+mod with_proofs;
+mod write_carried;
 mod write_control;
 mod write_forward_line;
 mod write_forward_lines;
@@ -150,12 +175,23 @@ mod write_line;
 mod write_video;
 
 pub use forward_room::forward_room;
-pub use line::{LineHandle, LinePut, VIDEO_QUEUE, VideoLine, line_put, line_take, new_line, write_fresh};
+pub use line::{LineHandle, LineNext, LinePut, VIDEO_QUEUE, VideoLine, line_drop, line_put, line_take, new_line, write_fresh};
+pub use pace::{PICTURES_LEAST, PICTURES_START, Pace, Paced, PathNow, path_now};
 pub use rooms::{Event, Forwarder, Present, Rooms, Share, Shown, Standing};
 pub use seat::Seat;
 pub use wire::{AUDIO, ForwardLine, ForwardMember, KEY_ASK_FIRST, KEY_ASK_LONGEST, SCREEN, SIGNATURE_BYTES, VIDEO, forward_alpn};
 
 use ask_client_key::ask_client_key;
+use carry::{Carry, PeerWire, Reach, Way};
+use carry_answer::carry_answer;
+use carry_ended::carry_ended;
+use carry_keys::carry_keys;
+use carry_nonce::carry_nonce;
+use carry_offer::carry_offer;
+use carry_offered::carry_offered;
+use carry_open::carry_open;
+use carry_statement::carry_statement;
+use carry_unreachable::carry_unreachable;
 use client_audio::client_audio;
 use client_video::client_video;
 use close_hub::close_hub;
@@ -169,6 +205,7 @@ use drop_asked::drop_asked;
 use end_grant::end_grant;
 use flush_inputs::flush_inputs;
 use forward_audio::forward_audio;
+use forward_carried::forward_carried;
 use forward_down::forward_down;
 use forward_keyframe::forward_keyframe;
 use forward_members::forward_members;
@@ -183,6 +220,8 @@ use new_link::new_link;
 use new_sealer::new_sealer;
 use open_hub::open_hub;
 use open_media::open_media;
+use pace_links::pace_links;
+use our_hello::our_hello;
 use our_participants_changed::our_participants_changed;
 use peer_absent::peer_absent;
 use peer_audio::peer_audio;
@@ -192,12 +231,15 @@ use peer_key::peer_key;
 use peer_key_again::peer_key_again;
 use peer_keyframe::peer_keyframe;
 use peer_large::peer_large;
+use peer_line::peer_line;
 use peer_of::peer_of;
 use peer_participants::peer_participants;
 use peer_removed::peer_removed;
+use peer_unreachable::peer_unreachable;
 use peer_up::peer_up;
 use peer_video::peer_video;
 use post_grant::post_grant;
+use read_carried::read_carried;
 use read_control::read_control;
 use read_datagrams::read_datagrams;
 use read_forward_group::read_forward_group;
@@ -213,6 +255,7 @@ use request_keyframes::request_keyframes;
 use room_changed::room_changed;
 use route_peers::route_peers;
 use run_hub::run_hub;
+use seal_carried::seal_carried;
 use seal_media::seal_media;
 use seat_audio::seat_audio;
 use seat_control::seat_control;
@@ -232,10 +275,13 @@ use send_key::send_key;
 use send_senders::send_senders;
 use sender_index::sender_index;
 use shown::shown;
+use start_carry::start_carry;
 use still_here::still_here;
+use take_carried::take_carried;
 use tell_client::tell_client;
 use tell_large::tell_large;
 use tell_links::tell_links;
+use tell_pace::tell_pace;
 use tell_signal::tell_signal;
 use verify_peer::verify_peer;
 use video_to_forwarder::video_to_forwarder;
@@ -244,6 +290,8 @@ use voice_to_forwarder::voice_to_forwarder;
 use watch_control::watch_control;
 use watch_link::watch_link;
 use watch_links::watch_links;
+use with_proofs::with_proofs;
+use write_carried::write_carried;
 use write_control::write_control;
 use write_forward_line::write_forward_line;
 use write_forward_lines::write_forward_lines;
@@ -279,8 +327,8 @@ const DRED_FRAMES: u8 = 100;
 const EXPECTED_LOSS: u8 = 20;
 /// The longest gap rebuilt from redundancy, in packets; a longer one starts the voice afresh.
 const LONGEST_GAP: u16 = 50;
-/// The most a path can be limited (`Link::limit`): the base layer of the smallest picture.
-const LIMIT_MOST: u8 = 3;
+/// The most one client's pictures take, its camera and its shared screen together, in bits a second.
+const PICTURES_MOST: u32 = 4_500_000;
 /// The most voice that may wait on its way to one peer, in bytes of datagrams: about six packets,
 /// a little over a tenth of a second. A packet that would wait behind more is not sent to that
 /// peer at all (the next one that goes carries the last second again), so a slow path makes the
@@ -288,6 +336,8 @@ const LIMIT_MOST: u8 = 3;
 const VOICE_WAITING_MOST: usize = 1100;
 /// How often a hub looks at the path to each peer.
 const LINK_WATCH: std::time::Duration = std::time::Duration::from_millis(500);
+/// How often it looks at what each path can take of the pictures (`pace_links`).
+const PACE_WATCH: std::time::Duration = std::time::Duration::from_millis(100);
 /// From this many other computers in a call on (three computers in it), everything goes through
 /// the forwarder: each computer then sends once, however many are in the call. It was five: with
 /// three or four other computers each sent its picture to every one of them, about 4.5 Mbit/s
@@ -569,27 +619,26 @@ enum HubCommand {
         generation: u64,
         participants: Vec<String>,
     },
-    /// A checked connection: the control stream both ways, what was read past the hello, and
-    /// whether this computer dialled it (`dialed`) or accepted it.
+    /// A checked computer, and what it is reached over.
     PeerUp {
         node: String,
         hub: String,
-        connection: Connection,
         participants: Vec<String>,
         decodes: Vec<String>,
-        control: SendStream,
-        control_in: RecvStream,
-        pending: Vec<u8>,
-        dialed: bool,
+        wire: PeerWire,
+    },
+    /// A dial of `node` found no way to it.
+    PeerUnreachable {
+        node: String,
     },
     /// A dial of `node` was answered that nobody is in the call there.
     PeerAbsent {
         node: String,
     },
-    /// Whether a connection to `node` is up, asked by its dial before each try.
+    /// How `node` is reached now, asked by its dial before each try.
     Linked {
         node: String,
-        answer: tokio::sync::oneshot::Sender<bool>,
+        answer: tokio::sync::oneshot::Sender<Reach>,
     },
     PeerDown {
         node: String,
@@ -653,6 +702,19 @@ enum HubCommand {
         generation: u64,
         members: Vec<ForwardMember>,
     },
+    /// A line the forwarder carried from `node`.
+    ForwardCarried {
+        generation: u64,
+        node: String,
+        line: Value,
+    },
+    /// The carried session `id` with `node` ended, or did not open; `again`: it broke, and is
+    /// opened again.
+    CarryEnded {
+        node: String,
+        id: u64,
+        again: bool,
+    },
     ForwardAudio {
         generation: u64,
         datagram: Bytes,
@@ -682,13 +744,15 @@ enum HubCommand {
 }
 
 /// What dialing and accepting read of a hub without asking it: its room, who it is in the call
-/// for and what its clients can decode, as of the hub's last change.
+/// for, what its clients can decode and whom the forwarder lists, as of the hub's last change.
 struct HubShared {
     /// This hub, as its hello names it to the other computers.
     id: String,
     room: String,
     participants: Mutex<Vec<String>>,
     decodes: Mutex<Vec<String>>,
+    /// The other computers the forwarder lists in the call now; empty while it is not connected.
+    listed: Mutex<BTreeSet<String>>,
 }
 
 /// A hub as others reach it.
@@ -739,21 +803,11 @@ struct Link {
     lost_packets: u64,
     /// The room for datagrams when none waits: what waits is this less the room now.
     datagram_room: usize,
-    /// How much this path is spared of the cameras: 0 not at all, 1 the base layer alone, 2 and 3
-    /// the base layer with every client here asked for a smaller picture (`watch_links`). A
-    /// camera is never left out: a path that can take little gets a small picture, not none.
-    limit: u8,
-    limit_changed: Instant,
-    /// The last time it was sent more again.
-    raised: Option<Instant>,
-    /// The last time the path could not take what was sent.
-    troubled: Option<Instant>,
-    /// How long the path must stay untroubled before it is sent more again; longer after each
-    /// step up that did not hold.
-    recover: std::time::Duration,
-    /// Since the last look: voice not sent because voice was already waiting, and video that
-    /// found its queue full.
-    voice_held: u32,
+    /// The pictures it is sent.
+    pace: Pace,
+    /// Since the last look: voice was not sent because voice was already waiting, and video found
+    /// its queue full.
+    voice_held: bool,
     video_blocked: bool,
     /// Over the whole connection, for the log.
     voice_sent: u64,
@@ -806,10 +860,10 @@ struct Forward {
     members_asked: Option<Instant>,
 }
 
-/// Another computer in the call.
+/// Another computer in the call, over a live connection or carried by the forwarder.
 struct PeerState {
     generation: u64,
-    connection: Connection,
+    way: Way,
     /// Dialled by the computer whose key sorts lower: of two connections between the same two
     /// computers, this one stays (`peer_up`).
     preferred: bool,
@@ -874,9 +928,17 @@ struct HubState {
     /// The seat index of each sender; a `None` keeps a place.
     senders: Vec<Option<SenderKey>>,
     dialing: BTreeSet<String>,
+    /// The computers the forwarder lists that were connected or dialled since it lists them
+    /// (`connect_peers`).
+    taken_up: BTreeSet<String>,
+    /// The computers a dial found no way to since a connection to them was last up
+    /// (`carry_unreachable`).
+    unreachable: BTreeSet<String>,
+    /// The carried sessions opening or up, by computer.
+    carries: BTreeMap<String, Carry>,
     next_generation: u64,
-    /// What every client is asked to send at: 0 is 720p, 1 is 540p, 2 is 360p, 3 is 180p.
-    pressure: u8,
+    /// What every client's pictures may take now, in bits a second (`pace_links`).
+    pictures: u32,
     /// Looks at the paths since the clients were last told of them.
     links_told: u8,
     /// What each participant here shares, by its desktop capture id.
