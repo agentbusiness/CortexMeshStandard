@@ -37,7 +37,9 @@ pub mod methods {
     pub const LEAVE: &str = "mesh.leave";
     /// `{}` -> [`super::Card`]: this node's capability card.
     pub const CARD: &str = "mesh.card";
-    /// `{}` -> [`super::PeersResult`]: every member's card and reachability.
+    /// [`super::PeersParams`] -> [`super::PeersResult`]. `{}`: every member, whether it is there, and
+    /// the cards held here. With `offers` or `software`: only the members that are there with one of
+    /// them, the nearest first, each with its card, read from it when it is not held here.
     pub const PEERS: &str = "mesh.peers";
     /// [`super::CallParams`] -> the called method's result (stream items pass through): one call on
     /// a member's frame (what members lend: its model's methods).
@@ -137,8 +139,50 @@ pub mod methods {
     pub const FILE_SEND: &str = "mesh.file.send";
 }
 
-/// The connection kinds (ALPNs) of the mesh besides `cortex/frame/1`, `cortex/pair/2` and
-/// `cortex/live/1`.
+/// What a member says about itself to the whole network, signed and passed on from neighbour to
+/// neighbour: how it is reached now and what it offers. Everyone that is there holds it for every
+/// member that is there, so a computer is found without a server and dialed only when it is needed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Contact {
+    /// Its addresses (`ip:port`), public and local.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<String>,
+    /// The relays it is reached through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
+    /// Computers it did not know reached it directly: anyone can dial it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    /// A computer that is always on (the app's setting), with what the app proves that by.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
+    /// The neighbours that pass its sealed packets on to it, when it cannot be dialed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<String>,
+    /// The app's software id.
+    #[serde(default)]
+    pub software: String,
+    /// What it offers ([`offers`]); the rest is on its card, asked when it is needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<String>,
+}
+
+/// The entries of [`Contact::offers`].
+pub mod offers {
+    /// `model:<tag>`: it lends a model for that work.
+    pub const MODEL: &str = "model:";
+    /// `service:<name>`: one of its plugins shares that service.
+    pub const SERVICE: &str = "service:";
+    /// Its card lists projects.
+    pub const PROJECTS: &str = "projects";
+    /// `lent:<category>`: its plugin of that category is up and the app lends methods of it.
+    pub const LENT: &str = "lent:";
+    /// It shares running apps with members.
+    pub const PREVIEWS: &str = "previews";
+}
+
+/// The connection kinds (ALPNs) of the mesh besides `cortex/frame/2`, `cortex/pair/3` and
+/// `cortex/live/2`.
 pub mod alpns {
     /// A member's view of a running app of this computer: each bidirectional stream starts with
     /// one `Req` (`preview.forward {preview_id}`, or `site.forward {site}` from the gateway), is
@@ -742,11 +786,15 @@ pub struct Peer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<Card>,
     pub reachable: bool,
-    /// `lan` (direct, a private address) | `direct` | `relay` | `` (not connected).
+    /// `lan` (direct, a private address) | `direct` | `passed` (through a neighbour of both) |
+    /// `relay` | `` (not connected: it is dialed when it is needed).
     #[serde(default)]
     pub path: String,
     #[serde(default)]
     pub rtt_ms: u32,
+    /// The software it runs, also of a member whose card is not held here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub software: String,
     /// Categories this node borrows from the member now.
     #[serde(default)]
     pub serving: Vec<String>,
@@ -754,6 +802,20 @@ pub struct Peer {
     /// computer has the same), empty when the log names none for it (a member whose log entry predates machine keys).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub computer: String,
+}
+
+/// What `mesh.peers` is asked for ([`methods::PEERS`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PeersParams {
+    /// Only members that offer one of these ([`offers`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<String>,
+    /// Only members that run one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub software: Vec<String>,
+    /// This many of the nearest that answer; 0: all of them.
+    #[serde(default)]
+    pub nearest: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

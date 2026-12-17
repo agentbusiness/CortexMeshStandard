@@ -143,10 +143,13 @@ const GAUGES_EVERY_MS: u64 = 600_000;
 /// change of theirs alone pushes the card only once per [`GAUGES_EVERY_MS`].
 const GAUGES: [&str; 3] = ["free_memory_bytes", "gpus", "serving"];
 const MODEL_GAUGES: [&str; 3] = ["tok_s", "prefill_tok_s", "load_ms"];
+/// What says how busy a model is.
+const MODEL_LOAD: [&str; 4] = ["slots_busy", "busy_foreground", "queued", "loaded"];
 
 /// What a card says, to tell whether it changed: everything but the moment it was built and its
 /// gauges, with the gauges' period in their place so that they reach the members now and then.
-pub fn fingerprint(card: &Card) -> String {
+/// Without `with_load` the load of its models is left out too.
+pub fn fingerprint(card: &Card, with_load: bool) -> String {
     let mut value = serde_json::to_value(card).unwrap_or(Value::Null);
     if let Some(object) = value.as_object_mut() {
         object.remove("updated_ms");
@@ -155,8 +158,8 @@ pub fn fingerprint(card: &Card) -> String {
         }
         if let Some(Value::Array(models)) = object.get_mut("models") {
             for model in models.iter_mut().filter_map(Value::as_object_mut) {
-                for gauge in MODEL_GAUGES {
-                    model.remove(gauge);
+                for gauge in MODEL_GAUGES.iter().chain(MODEL_LOAD.iter().filter(|_| !with_load)) {
+                    model.remove(*gauge);
                 }
             }
         }

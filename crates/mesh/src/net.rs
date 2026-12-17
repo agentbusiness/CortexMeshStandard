@@ -1,42 +1,50 @@
 //! The connections between members and what flows over them.
 //!
-//! One QUIC connection per member (iroh: dialed by key, direct on the LAN, hole-punched or relayed
-//! elsewhere, TLS 1.3 end to end). A connection from a key the membership log does not hold is
-//! closed at once. On `cortex/frame/1` every request is its own bidirectional stream carrying the
+//! One QUIC connection per member this computer is connected to ([`crate::neighbours`] says which;
+//! iroh: dialed by key, direct on the LAN, hole-punched, passed on by a neighbour
+//! ([`crate::passing`]) or relayed elsewhere, TLS 1.3 end to end). A connection from a key the membership log does not hold is
+//! closed at once. On `cortex/frame/2` every request is its own bidirectional stream carrying the
 //! frame's own envelopes ([`cortex_protocol::envelope::Message`]): the requester writes one `Req`, the
 //! serving side answers with `Item`s and one `Res`, and a `Cancel` or a closed stream cancels the
 //! forwarded call. What a member may ask is fixed ([`Mesh::lendable`]: the model, what the app declared it
 //! lends, and the services the plugins declare); the serving side forwards such a call to its app
-//! ([`crate::Host::call_stream`]) and nothing else.
+//! ([`crate::Host::call_stream`]) and nothing else. Datagrams on these connections are packets
+//! passed on.
 //!
-//! Mesh-level requests on the same streams: `mesh.card.push` (a member's card), `mesh.log.push`
-//! (the membership log), `mesh.reached` (the members connected here: [`crate::reach`]), `mesh.provides {category}` (the methods a category's plugin serves here),
+//! Mesh-level requests on the same streams: `mesh.log.heads`, `mesh.log.pull`, `mesh.log.put`,
+//! `mesh.log.changed` (the membership log, [`crate::log_exchange`]), `mesh.near` (to be neighbours,
+//! [`crate::neighbours`]), `mesh.news`, `mesh.news.compare`, `mesh.news.get` ([`crate::news`]),
+//! `mesh.card` and `mesh.card.push` (a member's card), `mesh.provides {category}` (the methods a category's plugin serves here),
 //! `mesh.events {prefixes}` (a stream of the frame's events with those prefixes, as items),
 //! `mesh.window.ticket` (this frame's token), `mesh.window` (the rest of the stream is one
 //! connection of the member's window to this frame: [`crate::projects`]), `mesh.model.claim |
 //! release` (one use of this computer's model for a member's run, when the model has the run's
 //! tag: [`crate::claims`]).
 //!
-//! `cortex/pair/2` runs the pairing exchange while a code is shown ([`crate::pairing`]).
+//! `cortex/pair/3` runs the pairing exchange while a code is shown ([`crate::pairing`]).
 //!
 //! `cortex/preview/1` carries a member's look at a running app of this computer, one stream per
 //! TCP connection ([`crate::forward`]); the share gateway dials nothing here, it reaches back on
 //! the connection this computer opened to it (`cortex/gateway/1`, [`crate::gateway`]).
 //!
-//! Sharing on the mesh (2026-11-30) adds on `cortex/frame/1`: `mesh.preview.shared` (the running
+//! Sharing on the mesh adds on `cortex/frame/2`: `mesh.preview.shared` (the running
 //! apps shared with the asking member), `mesh.presence.relay` (a member's pointer on a scope this
 //! computer holds), `mesh.file.put` (a file as a stream, [`crate::files`]), `mesh.image.have` and
 //! `mesh.image.load` (a container image as a stream, [`crate::images`]); `mesh.events` also
 //! serves members on other computers that follow what is shared with them ([`crate::shares`]).
 //!
-//! `cortex/live/1` is a member's live connection: a connection of its own, admitted like the
+//! `cortex/live/2` is a member's live connection: a connection of its own, admitted like the
 //! frame's (members only), whose streams and datagrams belong to the app ([`crate::live`]), for
 //! media that must not wait behind requests or behind each other. An app that carries none closes
 //! it. It is dialed only when the app asks ([`Mesh::dial_live`]), never kept by the mesh.
+//!
+//! An app on a version before 3 dials `cortex/frame/1`: it is told that it must be updated
+//! ([`EarlierHandler`]).
 
 use crate::members::Entry;
+use crate::neighbours::{InUse, Uses};
 use crate::pairing;
-use crate::service::Mesh;
+use crate::service::{Mesh, lock};
 use cortex_protocol::codec::{read_message, write_message};
 use cortex_protocol::contracts::mesh::{Card, alpns, answers, topics};
 use cortex_protocol::contracts::now_ms;
@@ -46,14 +54,18 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub const FRAME_ALPN: &[u8] = b"cortex/frame/1";
+pub const FRAME_ALPN: &[u8] = b"cortex/frame/2";
+
+/// The frame connection of the versions before 3.
+const EARLIER_ALPN: &[u8] = b"cortex/frame/1";
 
 /// A member's live connection ([`LiveHandler`], [`Mesh::dial_live`]).
-pub const LIVE_ALPN: &[u8] = b"cortex/live/1";
+pub const LIVE_ALPN: &[u8] = b"cortex/live/2";
 
 /// How long a dial may take before the member counts as unreachable for now.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
@@ -66,15 +78,14 @@ const CARD_STEP: Duration = Duration::from_secs(3);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a member has to take a new stream (a request): milliseconds on a live connection.
 const OPEN_STREAM: Duration = Duration::from_secs(5);
-/// How long a member has to take this computer's card or the log it is handed. A member that
-/// took the stream and never answered held every push after it: a dial never returned, and the
-/// card round stopped for every other member.
+/// How long a member has to take this computer's card. A member that took the stream and never
+/// answered held every push after it: the card round stopped for every other member.
 const PUSH_ANSWER: Duration = Duration::from_secs(10);
 /// How long a connection may go without a datagram from its member before [`Mesh::wake`] takes it
 /// for gone: iroh sends a heartbeat on every path every 5 s, so two missed ones mean the path
 /// died while this computer slept or was held back.
 const SILENT: Duration = Duration::from_secs(10);
-/// How often the connections are looked at, the members dialed and the rest of the round run.
+/// How often the connections are looked at, neighbours looked for and the rest of the round run.
 const ROUND: Duration = Duration::from_secs(15);
 /// How far the wall clock may run ahead of the monotonic one over one round before the round
 /// counts as a wake: the monotonic clock stands still while the computer sleeps.
@@ -109,30 +120,55 @@ impl ProtocolHandler for FrameHandler {
             connection.close(1u32.into(), b"not a member");
             return Ok(());
         }
-        self.0.connected(&node, connection.clone());
-        {
-            // The dialer sends its card; this side's goes back at once (not at the next round).
+        self.0.reached_by(&node, &connection);
+        let uses = self.0.connected(&node, connection.clone(), false);
+        if self.0.local_only(&node) {
+            // The dialer sends its card; this side's goes back at once (neighbours give each other
+            // theirs when they agree).
             let mesh = self.0.clone();
             let node = node.clone();
             tokio::spawn(async move { mesh.push_card_to(&node).await });
         }
-        serve_connection(self.0.clone(), node.clone(), connection.clone()).await;
+        serve_connection(self.0.clone(), node.clone(), connection.clone(), uses).await;
         self.0.disconnected(&node, &connection);
         Ok(())
     }
 }
 
 /// Serve a member's requests on a connection, dialed or accepted, until it closes: each stream it
-/// opens is one request.
-async fn serve_connection(mesh: Arc<Mesh>, node: String, connection: Connection) {
-    while let Ok((send, recv)) = connection.accept_bi().await {
-        let mesh = mesh.clone();
-        let node = node.clone();
-        tokio::spawn(async move {
-            if let Err(error) = serve_stream(mesh, node, send, recv).await {
-                tracing::debug!(%error, "a member's request ended with an error");
-            }
-        });
+/// opens is one request, each datagram a packet to pass on or one passed on to this computer.
+async fn serve_connection(mesh: Arc<Mesh>, node: String, connection: Connection, uses: Arc<Uses>) {
+    let packets = async {
+        let from = connection.remote_id();
+        while let Ok(datagram) = connection.read_datagram().await {
+            mesh.passing.received(&from, datagram);
+        }
+    };
+    let requests = async {
+        while let Ok((send, recv)) = connection.accept_bi().await {
+            let mesh = mesh.clone();
+            let node = node.clone();
+            let used = InUse::of(&uses);
+            tokio::spawn(async move {
+                if let Err(error) = serve_stream(mesh, node, send, recv).await {
+                    tracing::debug!(%error, "a member's request ended with an error");
+                }
+                drop(used);
+            });
+        }
+    };
+    tokio::join!(packets, requests);
+}
+
+/// An app on a version before 3: the two cannot talk, and it is told so.
+#[derive(Debug, Clone)]
+struct EarlierHandler;
+
+impl ProtocolHandler for EarlierHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        tracing::info!(node = %connection.remote_id().fmt_short(), "a member's app is on an earlier version of the mesh; it must be updated");
+        connection.close(7u32.into(), b"this app must be updated to reach the network");
+        Ok(())
     }
 }
 
@@ -201,13 +237,9 @@ impl ProtocolHandler for PairHandler {
             Ok(record) => {
                 attempt.open = false;
                 tracing::info!(name = %record.name, "a computer joined the cortex");
-                // The members hear of the joiner at once (else they refuse its connection), and it
-                // is dialed.
+                // The members hear of the joiner, or they would refuse its connection.
                 let mesh = self.0.clone();
-                tokio::spawn(async move {
-                    mesh.push_log().await;
-                    mesh.reach_all();
-                });
+                tokio::spawn(async move { mesh.spread_log(None).await });
             }
             Err(reason) => {
                 tracing::info!(%reason, "a pairing attempt failed");
@@ -231,6 +263,13 @@ async fn serve_stream(mesh: Arc<Mesh>, node: String, mut send: SendStream, mut r
         Ok(result) => Message::Res { id, ok: true, result: Some(result), error: None },
         Err(error) => Message::Res { id, ok: false, result: None, error: Some(error) },
     };
+    if !crate::log_exchange::before_all(&method) && !mesh.is_local(&node) {
+        // Who was taken out while this computer was away is known first.
+        mesh.log_compared().await;
+        if !mesh.is_member(&node) {
+            return Err("the member was removed".to_owned());
+        }
+    }
     match method.as_str() {
         "mesh.card.push" => {
             // A card that cannot be read is refused, never taken in silence: the sender then sends
@@ -247,32 +286,59 @@ async fn serve_stream(mesh: Arc<Mesh>, node: String, mut send: SendStream, mut r
             let message = answer(outcome);
             write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
         }
-        "mesh.log.push" => {
-            let entries: Vec<Entry> = serde_json::from_value(params.get("entries").cloned().unwrap_or(Value::Null)).unwrap_or_default();
-            // An app on this machine only, not in this network's log: its log is another network's.
-            let pushed = entries.clone();
-            let outcome = if !mesh.local_only(&node) { mesh.log_received(entries).map(|changed| json!({"changed": changed})).map_err(RpcError::invalid_params) } else { Ok(json!({"changed": false})) };
-            let changed = outcome.as_ref().is_ok_and(|value| value["changed"] == json!(true));
-            // The sender's copy lost to this one (a fork this side kept, or an older copy of a
-            // network linked in here): it gets this copy back, so it does not stay on its own.
-            if outcome.is_ok() && !mesh.local_only(&node) && !mesh.log_entries().starts_with(&pushed) {
-                let mesh = mesh.clone();
-                let node = node.clone();
-                tokio::spawn(async move { mesh.push_log_to(&node).await });
-            }
-            let message = answer(outcome);
+        "mesh.log.heads" | "mesh.near" | "mesh.news" | "mesh.news.compare" | "mesh.news.get" | "mesh.log.put" | "mesh.log.changed" if mesh.local_only(&node) => {
+            // An app on this computer that is in another network is told nothing of this one.
+            let message = answer(Err(RpcError::new(codes::CONTRACT_VIOLATION, "this app is in another network")));
             write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
-            // A log that changed here goes on to the members connected here, so a network linked
-            // into another reaches every member, not only those the linking node is connected to.
-            if changed {
-                let mesh = mesh.clone();
-                tokio::spawn(async move { mesh.push_log().await });
-            }
         }
-        crate::reach::REACHED => {
-            // An app on this machine only, not in this network's log, is told nothing of it.
-            let nodes = if mesh.local_only(&node) { Vec::new() } else { mesh.reached() };
-            let message = answer(Ok(json!({"nodes": nodes})));
+        "mesh.log.heads" => {
+            let message = answer(Ok(mesh.log_heads(&params)));
+            write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
+        }
+        "mesh.log.pull" => {
+            let have: Vec<String> = serde_json::from_value(params.get("have").cloned().unwrap_or(Value::Null)).unwrap_or_default();
+            let (entries, mine) = if mesh.local_only(&node) {
+                Default::default()
+            } else {
+                let log = lock(&mesh.log);
+                (log.missing(&have), log.have())
+            };
+            for part in entries.chunks(crate::log_exchange::PART) {
+                write_message(&mut send, &Message::Item { id, data: json!({ "entries": part }) }).await.map_err(|e| e.to_string())?;
+            }
+            write_message(&mut send, &answer(Ok(json!({ "have": mine })))).await.map_err(|e| e.to_string())?;
+        }
+        "mesh.log.put" => {
+            let network = params.get("network").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let outcome = serde_json::from_value::<Vec<Entry>>(params.get("entries").cloned().unwrap_or(Value::Null))
+                .map(|entries| json!({ "lacking": mesh.log_received(&node, &network, entries) }))
+                .map_err(|error| crate::log_exchange::unreadable(&error));
+            write_message(&mut send, &answer(outcome)).await.map_err(|e| e.to_string())?;
+            // What was new here goes on, so it reaches every member, not only those its author is
+            // connected to.
+            mesh.spread_log(Some(&node)).await;
+        }
+        "mesh.log.changed" => {
+            write_message(&mut send, &answer(Ok(json!({})))).await.map_err(|e| e.to_string())?;
+            mesh.compare_log(&node).await;
+        }
+        "mesh.near" => {
+            let message = answer(Ok(mesh.near_asked(&node)));
+            write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
+        }
+        "mesh.news" => {
+            let outcome = serde_json::from_value(params.get("items").cloned().unwrap_or(Value::Null)).map_err(|error| crate::log_exchange::unreadable(&error)).map(|items| {
+                mesh.news_received(&node, items);
+                json!({})
+            });
+            write_message(&mut send, &answer(outcome)).await.map_err(|e| e.to_string())?;
+        }
+        "mesh.news.compare" => {
+            let message = answer(Ok(mesh.news_compared(&params)));
+            write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
+        }
+        "mesh.news.get" => {
+            let message = answer(Ok(mesh.news_asked(&params)));
             write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
         }
         "mesh.provides" => {
@@ -536,18 +602,19 @@ impl Mesh {
                 })
                 .collect()
         };
-        let relays = parse(&crate::service::lock(&self.options).relays);
+        let relays = parse(&lock(&self.options).relays);
         if relays.is_empty() { parse(&self.config.relays) } else { relays }
     }
 
     /// A member's address as this computer may dial it: through the relays it was bound with only
     /// ([`own_relays_only`]).
-    fn reachable(&self, addr: EndpointAddr) -> EndpointAddr {
+    pub(crate) fn reachable(&self, addr: EndpointAddr) -> EndpointAddr {
         own_relays_only(addr, self.own_relays.get().map(Vec::as_slice).unwrap_or_default())
     }
 
     /// Bind the endpoint, start the accept loop and the local-network lookup.
     pub async fn start_net(self: &Arc<Self>) -> Result<(), String> {
+        let _ = self.itself.set(Arc::downgrade(self));
         let secret = self.me.secret.clone();
         // A forwarded development build opens hundreds of module requests at once, each its own
         // stream, and a call forwarder sends each sender's video in a call of hundreds on its own
@@ -558,14 +625,16 @@ impl Mesh {
         // public relays. A relay sees only encrypted traffic. `Minimal`, not iroh's `N0` preset:
         // that one also publishes this computer's address to n0's public directory and looks
         // members up there, and a member that still names n0's relay as its home would pull this
-        // computer onto that relay. Members are found by the addresses the membership log keeps,
+        // computer onto that relay. Members are found by their contacts (`crate::news`),
         // on the LAN by mDNS, and through the relays here.
         let own = self.relays_in_use();
         let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .secret_key(secret)
-            .alpns(vec![FRAME_ALPN.to_vec(), pairing::ALPN.to_vec(), LIVE_ALPN.to_vec(), alpns::PREVIEW.to_vec()])
+            .alpns(vec![FRAME_ALPN.to_vec(), EARLIER_ALPN.to_vec(), pairing::ALPN.to_vec(), LIVE_ALPN.to_vec(), alpns::PREVIEW.to_vec()])
             .transport_config(transport)
             .relay_mode(iroh::RelayMode::custom(own.clone()))
+            .add_custom_transport(Arc::new(crate::passing::PassedOn(self.passing.clone())))
+            .path_selector(Arc::new(crate::passing::Nearest))
             .bind()
             .await
             .map_err(|e| format!("cannot bind the mesh endpoint: {e}"))?;
@@ -581,6 +650,7 @@ impl Mesh {
         }
         let router = Router::builder(endpoint.clone())
             .accept(FRAME_ALPN, FrameHandler(self.clone()))
+            .accept(EARLIER_ALPN, EarlierHandler)
             .accept(pairing::ALPN, PairHandler(self.clone()))
             .accept(LIVE_ALPN, LiveHandler(self.clone()))
             .accept(alpns::PREVIEW, crate::forward::PreviewHandler(self.clone()))
@@ -590,38 +660,74 @@ impl Mesh {
         let mesh = self.clone();
         tokio::spawn(async move {
             mesh.refresh_local();
-            mesh.reach_all();
+            mesh.start_over();
             loop {
                 let (steady, wall) = (std::time::Instant::now(), now_ms());
                 tokio::time::sleep(ROUND).await;
                 // A computer that slept wakes here with its connections dead but still held.
                 let ran = u128::from(now_ms().saturating_sub(wall));
                 if ran.saturating_sub(steady.elapsed().as_millis()) > CLOCK_GAP.as_millis() {
-                    tracing::info!("this computer slept; its members are reached again");
+                    tracing::info!("this computer slept; it looks for its neighbours again");
                     mesh.wake().await;
                 } else {
                     mesh.silent_connections();
                 }
                 mesh.load_changed();
                 mesh.refresh_local();
-                mesh.reach_due();
-                let asking = mesh.clone();
-                tokio::spawn(async move { asking.ask_reached().await });
-                mesh.store_heard();
+                mesh.sweep_news();
+                mesh.look_at_servers();
+                mesh.let_go();
+                mesh.refresh_ways();
+                mesh.announce(false);
+                mesh.look_for_neighbours();
+                mesh.sample_memory();
+                mesh.store_memory();
                 mesh.sync_machine().await;
                 mesh.hand_over().await;
                 mesh.keep_gateway().await;
                 mesh.auto_join().await;
             }
         });
+        tokio::spawn(self.clone().pass_news_on());
+        tokio::spawn(self.clone().look_around());
+        tokio::spawn(self.clone().watch_address());
         let mesh = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(CARD_STEP).await;
                 mesh.push_card().await;
+                if mesh.contacts_changed.swap(false, Ordering::SeqCst) {
+                    mesh.models_changed();
+                    mesh.notify("peers");
+                }
             }
         });
         Ok(())
+    }
+
+    /// The members heard on the local network, as they come and go.
+    async fn look_around(self: Arc<Self>) {
+        use futures_util::StreamExt;
+        use iroh_mdns_address_lookup::DiscoveryEvent;
+        let Some(mdns) = self.mdns.get() else { return };
+        let mut events = mdns.subscribe().await;
+        while let Some(event) = events.next().await {
+            match event {
+                DiscoveryEvent::Discovered { endpoint_info, .. } => self.around(endpoint_info.endpoint_id.to_string(), true),
+                DiscoveryEvent::Expired { endpoint_id } => self.around(endpoint_id.to_string(), false),
+                _ => {}
+            }
+        }
+    }
+
+    /// Say this computer's contact again as soon as its address changed.
+    async fn watch_address(self: Arc<Self>) {
+        use n0_watcher::Watcher;
+        let Some(endpoint) = self.endpoint.get() else { return };
+        let mut address = endpoint.watch_addr();
+        while address.updated().await.is_ok() {
+            self.announce(false);
+        }
     }
 
     pub fn endpoint(&self) -> Option<&Endpoint> {
@@ -633,10 +739,11 @@ impl Mesh {
         self.endpoint.get().map(Endpoint::addr)
     }
 
-    /// Reach the members again at once, after this computer woke, its screen was unlocked or its
+    /// Be in touch again at once, after this computer woke, its screen was unlocked or its
     /// network changed: the endpoint looks at its network again, a connection nothing was heard on
-    /// for [`SILENT`] is closed (it would keep its member from being dialed), the members
-    /// not connected are dialed, the ones heard last first ([`Mesh::reach_all`]), and the card goes to every connected one. The app calls it when it
+    /// for [`SILENT`] is closed (it would keep its member from being dialed), this computer's
+    /// contact is said again, neighbours are looked for ([`Mesh::start_over`]), and the card goes to
+    /// the ones there are. The app calls it when it
     /// learns of a wake; the mesh's own round calls it when its clocks show the computer slept.
     pub async fn wake(self: &Arc<Self>) {
         if let Some(endpoint) = self.endpoint.get() {
@@ -646,7 +753,13 @@ impl Mesh {
             connection.close(0u32.into(), b"silent");
             self.disconnected(&node, &connection);
         }
-        self.reach_all();
+        self.look_again();
+        let standing: Vec<String> = self.neighbours();
+        for node in standing {
+            let mesh = self.clone();
+            tokio::spawn(async move { mesh.compare_log(&node).await });
+        }
+        self.start_over();
         self.push_card().await;
     }
 
@@ -656,7 +769,7 @@ impl Mesh {
     pub(crate) fn silent_connections(&self) -> Vec<(String, Connection)> {
         let connections = self.connections();
         let now = now_ms();
-        let mut heard = crate::service::lock(&self.heard);
+        let mut heard = lock(&self.heard);
         heard.retain(|node, _| connections.contains_key(node));
         let mut silent = Vec::new();
         for (node, connection) in connections {
@@ -676,26 +789,15 @@ impl Mesh {
         silent
     }
 
-    /// Connect to one member (its requests are then served on the connection in the background);
-    /// false when it is not reachable now.
-    pub async fn dial(self: &Arc<Self>, member: &cortex_protocol::contracts::mesh::Member) -> bool {
-        let Some(endpoint) = self.endpoint.get() else { return false };
-        let node = member.node.clone();
-        let Ok(id) = node.parse::<EndpointId>() else { return false };
-        let addr = self.reachable(member.addrs.first().and_then(|text| serde_json::from_str::<EndpointAddr>(text).ok()).unwrap_or_else(|| EndpointAddr::new(id)));
+    /// Dial one member, once ([`Mesh::connect`] is the way to it); its requests are then served on
+    /// the connection in the background. False when it is not reachable now.
+    pub(crate) async fn dial(self: &Arc<Self>, node: &str) -> bool {
+        let (Some(endpoint), Some(addr)) = (self.endpoint.get(), self.address_of(node).await) else { return false };
         match tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, FRAME_ALPN)).await {
             Ok(Ok(connection)) => {
-                self.connected(&node, connection.clone());
-                self.push_card_to(&node).await;
-                if !self.local_only(&node) {
-                    self.push_log_to(&node).await;
-                }
+                let uses = self.connected(node, connection.clone(), true);
                 // The member's requests come over this connection too.
-                let mesh = self.clone();
-                tokio::spawn(async move {
-                    serve_connection(mesh.clone(), node.clone(), connection.clone()).await;
-                    mesh.disconnected(&node, &connection);
-                });
+                self.clone().serve_dialed(node.to_owned(), connection, uses);
                 true
             }
             Ok(Err(error)) => {
@@ -709,80 +811,63 @@ impl Mesh {
         }
     }
 
+    /// Serve a member's requests on a connection dialed here, in the background, until it closes. A
+    /// request may dial in turn, so this is where the types of the two end.
+    fn serve_dialed(self: Arc<Self>, node: String, connection: Connection, uses: Arc<Uses>) {
+        let serving: futures_util::future::BoxFuture<'static, ()> = Box::pin(async move {
+            serve_connection(self.clone(), node.clone(), connection.clone(), uses).await;
+            self.disconnected(&node, &connection);
+        });
+        tokio::spawn(serving);
+    }
+
     /// A live connection to a member, for the app's own streams and datagrams ([`crate::live`]).
     /// The mesh keeps no record of it: the app holds it and closes it.
     pub async fn dial_live(&self, node: &str) -> Result<Connection, RpcError> {
         self.dial_alpn(node, LIVE_ALPN).await
     }
 
-    /// A connection of its own to a member for one connection kind (`cortex/live/1`,
+    /// A connection of its own to a member for one connection kind (`cortex/live/2`,
     /// `cortex/preview/1`); the caller holds it and closes it.
     pub async fn dial_alpn(&self, node: &str, alpn: &[u8]) -> Result<Connection, RpcError> {
-        let unreachable = || {
-            let name = self.member(node).map(|member| member.name).unwrap_or_else(|| "The computer".to_owned());
-            RpcError::new(codes::UNAVAILABLE, format!("{name} is not reachable now")).retryable()
-        };
-        let Some(member) = self.member(node) else { return Err(unreachable()) };
-        let Some(endpoint) = self.endpoint.get() else { return Err(unreachable()) };
-        let Ok(id) = node.parse::<EndpointId>() else { return Err(unreachable()) };
-        let addr = self.reachable(member.addrs.first().and_then(|text| serde_json::from_str::<EndpointAddr>(text).ok()).unwrap_or_else(|| EndpointAddr::new(id)));
+        let unreachable = || self.unreachable(node);
+        let mesh = self.arc().filter(|_| self.is_member(node)).ok_or_else(unreachable)?;
+        let (Some(endpoint), Some(addr)) = (self.endpoint.get(), mesh.address_of(node).await) else { return Err(unreachable()) };
         match tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, alpn)).await {
             Ok(Ok(connection)) => Ok(connection),
             _ => Err(unreachable()),
         }
     }
 
-    /// One call on a member's frame: `items` gets every stream item; the result comes back.
+    /// One call on a member's frame, dialed for it when it is there and not connected: `items` gets
+    /// every stream item; the result comes back.
     pub async fn call_member(&self, node: &str, method: &str, params: Value, items: Option<mpsc::UnboundedSender<Value>>, cancel: CancellationToken) -> Result<Value, RpcError> {
-        let Some(connection) = self.connection(node) else {
-            return Err(RpcError::new(codes::UNAVAILABLE, "the member is not reachable now").retryable());
-        };
-        // A connection that still looks open but carries nothing (the member's computer slept, its
-        // path died) would hold the call until it closes, about two minutes: a stream not opened
-        // in time is a member that is not there.
-        let opened = tokio::time::timeout(OPEN_STREAM, connection.open_bi()).await.map_err(|_| RpcError::new(codes::UNAVAILABLE, "the member did not take a stream in time").retryable())?;
-        let (mut send, mut recv) = opened.map_err(|e| RpcError::new(codes::UNAVAILABLE, format!("cannot open a stream to the member: {e}")).retryable())?;
-        let id = 1;
-        write_message(&mut send, &Message::Req { id, method: method.to_owned(), params }).await.map_err(|e| RpcError::new(codes::UNAVAILABLE, e.to_string()).retryable())?;
-        loop {
-            tokio::select! {
-                next = read_message(&mut recv) => match next {
-                    Ok(Some(Message::Item { data, .. })) => {
-                        if let Some(items) = &items {
-                            let _ = items.send(data);
-                        }
-                    }
-                    Ok(Some(Message::Res { ok, result, error, .. })) => {
-                        let _ = send.finish();
-                        return if ok { Ok(result.unwrap_or(Value::Null)) } else { Err(error.unwrap_or_else(|| RpcError::internal("the member answered with an empty error"))) };
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Err(RpcError::new(codes::CONNECTION_CLOSED, "the member closed the stream").retryable()),
-                    Err(error) => return Err(RpcError::new(codes::CONNECTION_CLOSED, error.to_string()).retryable()),
-                },
-                _ = cancel.cancelled() => {
-                    let _ = write_message(&mut send, &Message::Cancel { id }).await;
-                    let _ = send.finish();
-                    return Err(RpcError::new(codes::CANCELLED, "cancelled"));
-                }
-            }
-        }
+        let reached = self.reach(node).await?;
+        call_on(reached, method, params, items, cancel).await
     }
 
-    /// This computer's card to every connected member that has not got it as it is now: read once
-    /// for all of them (its models' load included), and sent only where it changed (seen: every
-    /// app sent its whole card to every other every 15 s, reading its models' load again for each
-    /// member, which grows with the square of the apps in the network).
+    /// One call on a member that is connected now.
+    pub(crate) async fn call_connected(&self, node: &str, method: &str, params: Value, items: Option<mpsc::UnboundedSender<Value>>, cancel: CancellationToken) -> Result<Value, RpcError> {
+        let reached = self.in_use(node).ok_or_else(|| self.unreachable(node))?;
+        call_on(reached, method, params, items, cancel).await
+    }
+
+    /// This computer's card to every neighbour and every app on this computer that has not got it as
+    /// it is now: read once for all of them, and sent only where it changed. The load of its
+    /// models, which changes all the time, is a change for the apps on this computer only; a
+    /// member elsewhere hears it when it asks for the model. What everyone should know of the card
+    /// goes into this computer's contact.
     pub async fn push_card(self: &Arc<Self>) {
-        let nodes: Vec<String> = self.connections().keys().cloned().collect();
-        if nodes.is_empty() {
-            return;
-        }
         let card = self.my_card().await;
+        let offers = self.offers_of(&card);
+        if std::mem::replace(&mut *lock(&self.offers), offers.clone()) != offers {
+            self.announce(false);
+        }
+        let nodes: Vec<String> = lock(&self.links).iter().filter(|(node, link)| link.near || self.is_local(node)).map(|(node, _)| node.clone()).collect();
         for node in nodes {
             let card = self.card_as_seen_by(card.clone(), &node);
-            let fingerprint = crate::card::fingerprint(&card);
-            let known = crate::service::lock(&self.sent_cards).get(&node).cloned();
+            let fingerprint = crate::card::fingerprint(&card, self.is_local(&node));
+            let known = lock(&self.sent_cards).get(&node).cloned();
             if known.as_ref() == Some(&fingerprint) {
                 continue;
             }
@@ -790,19 +875,19 @@ impl Mesh {
         }
     }
 
-    /// This computer's card to one member, whatever it was sent before: a new connection, or a
-    /// member whose rights here changed.
+    /// This computer's card to one connected member, whatever it was sent before: a new neighbour,
+    /// or a member whose rights here changed.
     pub async fn push_card_to(&self, node: &str) {
         let card = self.card_for(node).await;
-        let fingerprint = crate::card::fingerprint(&card);
+        let fingerprint = crate::card::fingerprint(&card, self.is_local(node));
         self.send_card(node, card, fingerprint).await;
     }
 
     /// One card to one member, remembered as its own once the member took it within
     /// [`PUSH_ANSWER`] (a card that did not arrive is sent again on the next look).
     async fn send_card(&self, node: &str, card: Card, fingerprint: String) {
-        let sent = tokio::time::timeout(PUSH_ANSWER, self.call_member(node, "mesh.card.push", serde_json::to_value(card).unwrap_or(Value::Null), None, CancellationToken::new())).await;
-        let mut sent_cards = crate::service::lock(&self.sent_cards);
+        let sent = tokio::time::timeout(PUSH_ANSWER, self.call_connected(node, "mesh.card.push", serde_json::to_value(card).unwrap_or(Value::Null), None, CancellationToken::new())).await;
+        let mut sent_cards = lock(&self.sent_cards);
         if matches!(sent, Ok(Ok(_))) {
             sent_cards.insert(node.to_owned(), fingerprint);
         } else {
@@ -810,28 +895,16 @@ impl Mesh {
         }
     }
 
-    /// The membership log to one member, given [`PUSH_ANSWER`] to take it; one that does not gets
-    /// it again with the next push.
-    pub async fn push_log_to(&self, node: &str) {
-        let entries = self.log_entries();
-        let _ = tokio::time::timeout(PUSH_ANSWER, self.call_member(node, "mesh.log.push", json!({"entries": entries}), None, CancellationToken::new())).await;
-    }
-
-    pub async fn push_log(&self) {
-        let nodes: Vec<String> = self.connections().keys().filter(|node| !self.local_only(node)).cloned().collect();
-        for node in nodes {
-            self.push_log_to(&node).await;
-        }
-    }
-
-    /// The path a connection uses now: `direct`, `relay` or empty, and its round trip.
-    /// The selected path to a member: `lan` (direct, a private address: the local network),
-    /// `direct` (hole-punched across networks) or `relay`, with its round trip.
+    /// The path a connection uses now: `lan` (direct, a private address: the local network),
+    /// `direct` (across networks), `passed` (through a neighbour of both, [`crate::passing`]),
+    /// `relay`, or empty; and its round trip.
     pub fn path_of(connection: &Connection) -> (String, u32) {
         for path in connection.paths().iter() {
             if path.is_selected() {
                 let kind = if path.is_relay() {
                     "relay"
+                } else if !path.is_ip() {
+                    "passed"
                 } else if let iroh::TransportAddr::Ip(addr) = path.remote_addr()
                     && is_local_network(&addr.ip())
                 {
@@ -846,31 +919,29 @@ impl Mesh {
     }
 
     /// Join another cortex with a code: the inviter is found on the local network or named by the
-    /// invitation's ticket; the exchange gives this node the membership log.
+    /// invitation's ticket; once let in, this node reads the membership log from it.
     pub async fn join(self: &Arc<Self>, code: &str, name: &str) -> Result<(), String> {
         let endpoint = self.endpoint.get().ok_or("the mesh is not started")?;
         let (words, ticket) = match code.split_once('@') {
             Some((words, ticket)) => (crate::words::normalize(words), Some(ticket.trim().to_owned())),
             None => (crate::words::normalize(code), None),
         };
-        let my_addr = self.my_addr().map(|addr| serde_json::to_string(&addr).unwrap_or_default()).into_iter().collect::<Vec<_>>();
         let try_one = |addr: EndpointAddr| {
             let words = words.clone();
             let name = name.to_owned();
-            let my_addr = my_addr.clone();
             let endpoint = endpoint.clone();
             let me = self.clone();
             async move {
                 let inviter = addr.id.to_string();
-                let connection = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, pairing::ALPN)).await.map_err(|_| "no answer".to_owned())?.map_err(|e| e.to_string())?;
+                let connection = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr.clone(), pairing::ALPN)).await.map_err(|_| "no answer".to_owned())?.map_err(|e| e.to_string())?;
                 let (send, recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
                 let mut stream = tokio::io::join(recv, send);
-                let entries = pairing::join(&mut stream, &words, &me.me, &inviter, &name, my_addr).await?;
-                let _ = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await;
-                Ok::<Vec<Entry>, String>(entries)
+                let network = pairing::join(&mut stream, &words, &me.me, &inviter, &name).await?;
+                connection.close(0u32.into(), b"paired");
+                Ok::<(EndpointAddr, String), String>((addr, network))
             }
         };
-        let entries = match ticket {
+        let (inviter, network) = match ticket {
             Some(ticket) => {
                 let addr = self.reachable(decode_ticket(&ticket)?);
                 try_one(addr).await?
@@ -891,25 +962,35 @@ impl Mesh {
                         continue;
                     }
                     match try_one(addr).await {
-                        Ok(entries) => found = Some(entries),
+                        Ok(joined) => found = Some(joined),
                         Err(reason) => tracing::debug!(%reason, "a nearby node did not take the code"),
                     }
                 }
                 found.ok_or("no computer nearby accepted the code (is the code shown there, and are both on the same network?)")?
             }
         };
-        self.adopt_log(entries)?;
+        // A member now, this computer reads the list of members on a connection as any member's. The
+        // inviter is no member here yet, so the connection stands apart from the others.
+        let node = inviter.id.to_string();
+        let connection = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(inviter, FRAME_ALPN)).await.map_err(|_| "no answer".to_owned())?.map_err(|e| e.to_string())?;
+        let uses = self.connected(&node, connection.clone(), true);
+        let read = self.read_new_log(&node, &network).await;
+        if read.is_err() {
+            connection.close(0u32.into(), b"not joined");
+        }
+        self.clone().serve_dialed(node, connection, uses);
+        read?;
         // This computer's machine key comes in with this app, so its other apps follow it; the
         // members of a network linked in by this join hear of it now.
         self.sync_machine().await;
-        self.push_log().await;
-        self.reach_all();
+        self.spread_log(None).await;
+        self.start_over();
         Ok(())
     }
 }
 
 /// A private, link-local or loopback address: the other computer is on this network.
-fn is_local_network(ip: &std::net::IpAddr) -> bool {
+pub(crate) fn is_local_network(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
         std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_private() || v4.is_link_local()),
@@ -967,6 +1048,40 @@ pub fn encode_ticket(addr: &EndpointAddr) -> String {
 pub fn decode_ticket(ticket: &str) -> Result<EndpointAddr, String> {
     let bytes = data_encoding::BASE32_NOPAD.decode(ticket.trim().to_uppercase().as_bytes()).map_err(|_| "the invitation is not readable".to_owned())?;
     serde_json::from_slice(&bytes).map_err(|_| "the invitation is not readable".to_owned())
+}
+
+/// One call on a connection, which is in use until the call ends.
+async fn call_on((connection, _used): (Connection, InUse), method: &str, params: Value, items: Option<mpsc::UnboundedSender<Value>>, cancel: CancellationToken) -> Result<Value, RpcError> {
+    // A connection that still looks open but carries nothing (the member's computer slept, its
+    // path died) would hold the call until it closes, about half a minute: a stream not opened
+    // in time is a member that is not there.
+    let opened = tokio::time::timeout(OPEN_STREAM, connection.open_bi()).await.map_err(|_| RpcError::new(codes::UNAVAILABLE, "the member did not take a stream in time").retryable())?;
+    let (mut send, mut recv) = opened.map_err(|e| RpcError::new(codes::UNAVAILABLE, format!("cannot open a stream to the member: {e}")).retryable())?;
+    let id = 1;
+    write_message(&mut send, &Message::Req { id, method: method.to_owned(), params }).await.map_err(|e| RpcError::new(codes::UNAVAILABLE, e.to_string()).retryable())?;
+    loop {
+        tokio::select! {
+            next = read_message(&mut recv) => match next {
+                Ok(Some(Message::Item { data, .. })) => {
+                    if let Some(items) = &items {
+                        let _ = items.send(data);
+                    }
+                }
+                Ok(Some(Message::Res { ok, result, error, .. })) => {
+                    let _ = send.finish();
+                    return if ok { Ok(result.unwrap_or(Value::Null)) } else { Err(error.unwrap_or_else(|| RpcError::internal("the member answered with an empty error"))) };
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(RpcError::new(codes::CONNECTION_CLOSED, "the member closed the stream").retryable()),
+                Err(error) => return Err(RpcError::new(codes::CONNECTION_CLOSED, error.to_string()).retryable()),
+            },
+            _ = cancel.cancelled() => {
+                let _ = write_message(&mut send, &Message::Cancel { id }).await;
+                let _ = send.finish();
+                return Err(RpcError::new(codes::CANCELLED, "cancelled"));
+            }
+        }
+    }
 }
 
 /// A received event for the events subscribers (called from the plugin's `event`).

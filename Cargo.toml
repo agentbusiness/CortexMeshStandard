@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "2.6.0"
+version = "3.0.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.94"
@@ -27,11 +27,14 @@ core-graphics = { version = "0.25", features = ["highsierra", "elcapitan"] }
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hex = "0.4"
-iroh = "1.4"
+iroh = { version = "~1.5", features = ["unstable-custom-transports"] }
+iroh-base = "~1.5"
 iroh-mdns-address-lookup = "0.6"
 libc = "0.2.183"
 minijinja = "3.1.0"
 minijinja-contrib = "3.1.0"
+n0-watcher = "1"
+noq-udp = { version = "1", default-features = false }
 opusic-c = { version = "1.6.1", features = ["dred"] }
 parquet = { version = "58.1.0", default-features = false }
 rand = "0.10"

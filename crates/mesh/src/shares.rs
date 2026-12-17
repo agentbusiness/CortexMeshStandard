@@ -150,6 +150,11 @@ impl Mesh {
         Ok(true)
     }
 
+    /// Whether a running app here is shared with a member (it goes into this computer's contact).
+    pub(crate) fn shares_previews(&self) -> bool {
+        lock(&self.shares.list).iter().any(|share| share.scope.starts_with("preview:"))
+    }
+
     pub fn share_set(&self, params: ShareSetParams) -> Result<ShareInfo, RpcError> {
         let scope = params.scope.trim().to_owned();
         if svc::split_scope(&scope).is_none() {
@@ -210,8 +215,7 @@ impl Mesh {
 
     /// The network's node in the graph, for a share to every member.
     fn mesh_ref(&self) -> Option<Value> {
-        let log = lock(&self.log);
-        log.entries.first().map(|first| crate::store::node("Mesh", &first.hash()))
+        lock(&self.log).id().map(|network| crate::store::node("Mesh", network))
     }
 
     // --- guests ----------------------------------------------------------------------------------
@@ -359,11 +363,10 @@ impl Mesh {
 
     /// Hear a member's events of these prefixes, published here as they come, until unfollowed
     /// or the connection goes (the window follows again when the member is back).
-    pub fn follow(self: &Arc<Self>, params: FollowParams) -> Result<(), RpcError> {
+    pub async fn follow(self: &Arc<Self>, params: FollowParams) -> Result<(), RpcError> {
         let node = self.resolve_node(&params.member).ok_or_else(|| RpcError::not_found("no such member"))?;
-        if self.connection(&node).is_none() {
-            let name = self.member(&node).map(|member| member.name).unwrap_or_else(|| "The computer".to_owned());
-            return Err(RpcError::new(codes::UNAVAILABLE, format!("{name} is not reachable now")).retryable());
+        if !self.online(&node) {
+            return Err(self.unreachable(&node));
         }
         let mut prefixes: Vec<String> = params.topics.iter().map(|topic| topic.trim().trim_end_matches('.').to_owned() + ".").filter(|prefix| prefix.len() > 1).collect();
         prefixes.sort();
@@ -374,7 +377,7 @@ impl Mesh {
         // Only the services that member shares (its card) and presence: nothing it sends under
         // another topic is published here.
         let presence = format!("{}.", topics::PRESENCE);
-        let offered: Vec<String> = lock(&self.cards).get(&node).map(|card| card.services.iter().map(|offered| format!("{}.", offered.service)).collect()).unwrap_or_default();
+        let offered: Vec<String> = self.card_of(&node).await.map(|card| card.services.iter().map(|offered| format!("{}.", offered.service)).collect()).unwrap_or_default();
         prefixes.retain(|prefix| *prefix == presence || offered.iter().any(|service| prefix.starts_with(service.as_str())));
         if prefixes.is_empty() {
             return Err(RpcError::invalid_params("that computer shares none of these; follow a service it shares (mesh.shares) or `mesh.presence`"));

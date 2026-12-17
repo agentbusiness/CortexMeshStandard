@@ -299,7 +299,7 @@ impl Mesh {
             return Ok(ImagePushResult { present: true, sent_layers: 0, kept_layers: layers.len() as u32, sent_bytes: 0 });
         }
         let have: HashSet<String> = serde_json::from_value(answer.get("have").cloned().unwrap_or(Value::Null)).unwrap_or_default();
-        let connection = self.connection(node).ok_or_else(|| RpcError::new(codes::UNAVAILABLE, "the member is not reachable now").retryable())?;
+        let (connection, _used) = self.reach(node).await?;
         let (mut send, mut recv) = connection.open_bi().await.map_err(|e| RpcError::new(codes::UNAVAILABLE, format!("cannot open a stream to the member: {e}")).retryable())?;
         write_message(&mut send, &Message::Req { id: 1, method: "mesh.image.load".to_owned(), params: json!({ "id": id }) }).await.map_err(|e| RpcError::new(codes::UNAVAILABLE, e.to_string()))?;
         // `docker save` read on a blocking thread, its entries handed over as wire bytes.

@@ -4,27 +4,29 @@ use crate::borrow::Borrow;
 use crate::config::Config;
 use crate::host::Ctx;
 use crate::identity::Identity;
-use crate::members::{Entry, Log};
+use crate::members::Log;
+use crate::neighbours::{Link, Neighbours, offers_in};
+use crate::news::News;
+use crate::passing::Passing;
 use crate::pairing::JoinerRecord;
 use crate::store::{self, Write};
 use cortex_local::apps::LocalApp;
 use cortex_protocol::contracts::mesh::{
     AllowParams, CallParams, Card, Changed, ClaimParams, FileSendParams, GuestKeyParams, GuestsResult, ImagePushParams, LendParams, Member, MemberParams, MembersResult, MeshStatus, NameParams,
-    NodeParams, PairCode, PairJoinParams, Peer, PeersResult, PlaceEndParams, ShareListParams, SharesResult, methods, topics,
+    NodeParams, PairCode, PairJoinParams, Peer, PeersParams, PeersResult, PlaceEndParams, ShareListParams, SharesResult, methods, topics,
 };
 use cortex_protocol::contracts::now_ms;
 use cortex_protocol::{RpcError, codes, parse_params, to_value};
 use iroh::Endpoint;
-use iroh::endpoint::Connection;
 use iroh::protocol::Router;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 pub const PROVIDES: &[&str] = &[
@@ -87,6 +89,12 @@ const PAIRING_ATTEMPTS: u32 = 3;
 /// build that changed anything reaches every member: two minutes (seen: every app built its card
 /// every 30 s and sent it to every other).
 const CARD_TTL_MS: u64 = 120_000;
+/// How long the card of a member that does not give it by itself is used before it is read again.
+const CARD_FRESH: Duration = Duration::from_secs(60);
+/// How many members' cards one `mesh.peers` reads at a time.
+const CARDS_AT_ONCE: usize = 6;
+/// How long the neighbours have to hear that this app closes.
+const GOODBYE: Duration = Duration::from_secs(1);
 /// How long a method that changes the membership waits for the log to be read from the store.
 const LOAD_WAIT: Duration = Duration::from_secs(10);
 /// The person's mesh options for this app (the app's `options`), read once at start.
@@ -149,6 +157,9 @@ struct EventSub {
     tx: EventTx,
 }
 
+/// Members by node, shared without copying.
+type Members = Arc<BTreeMap<String, Member>>;
+
 impl std::fmt::Debug for Mesh {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mesh").field("node", &self.me.hex()).finish()
@@ -170,17 +181,42 @@ pub struct Mesh {
     pub options: Mutex<Options>,
     name: Mutex<String>,
     pub(crate) log: Mutex<Log>,
+    /// The members with the apps on this machine among them, and the members it was made of.
+    everyone: Mutex<Option<(Members, Members)>>,
     pub(crate) cards: Mutex<HashMap<String, Card>>,
+    /// When each member's card was last taken in.
+    carded: Mutex<HashMap<String, Instant>>,
     my_card: Mutex<Option<Card>>,
     /// What each connected member was last sent of this computer's card
     /// ([`crate::card::fingerprint`]): a card goes to a member only when it differs.
     pub(crate) sent_cards: Mutex<HashMap<String, String>>,
-    conns: Mutex<HashMap<String, Connection>>,
+    /// The connections that stand ([`crate::neighbours`]), and the second ones of a pair that go once
+    /// nothing uses them.
+    pub(crate) links: Mutex<HashMap<String, Link>>,
+    pub(crate) parting: Mutex<Vec<(String, Link)>>,
     /// What was last heard on each member's connection ([`crate::net::Heard`]), for
     /// [`Mesh::wake`] to tell a connection that went silent while this computer slept.
     pub(crate) heard: Mutex<HashMap<String, crate::net::Heard>>,
-    /// Which members that are away are dialed, and when ([`crate::reach`]).
-    pub(crate) reach: Mutex<crate::reach::Reach>,
+    /// What is known of the log the apps on this computer share ([`crate::machine`]).
+    pub(crate) shared: Mutex<crate::machine::Shared>,
+    /// Whom to be neighbours with, and what is remembered of members ([`crate::neighbours`]).
+    pub(crate) near: Mutex<Neighbours>,
+    /// What the members say to everyone ([`crate::news`]), and that some of it waits to go on.
+    pub(crate) news: Mutex<News>,
+    pub(crate) news_waiting: Notify,
+    /// Contacts changed since the app was last told.
+    pub(crate) contacts_changed: AtomicBool,
+    /// The packets passed on for members ([`crate::passing`]).
+    pub(crate) passing: Arc<Passing>,
+    /// The proof that this computer is always on ([`Mesh::set_server`]); empty: it is not.
+    pub(crate) server: Mutex<String>,
+    /// What this computer's contact says it offers.
+    pub(crate) offers: Mutex<Vec<String>>,
+    /// This log was compared with another member's since this computer started or woke
+    /// ([`crate::log_exchange`]).
+    pub(crate) compared: watch::Sender<bool>,
+    /// This mesh, for the work it starts in the background.
+    pub(crate) itself: OnceLock<Weak<Mesh>>,
     /// The calls this computer is in ([`Mesh::spare_line`]).
     pub(crate) spared: std::sync::atomic::AtomicU32,
     pub endpoint: OnceLock<Endpoint>,
@@ -197,7 +233,7 @@ pub struct Mesh {
     pub handed: Mutex<BTreeMap<String, cortex_protocol::contracts::mesh::UsedModel>>,
     event_subs: Mutex<Vec<EventSub>>,
     pub placements: crate::place::Placements,
-    pub links: crate::projects::Links,
+    pub windows: crate::projects::Links,
     pub claims: crate::claims::Claims,
     /// Apps of this person on this machine, trusted while they run ([`cortex_local::apps`]).
     pub local: Mutex<HashMap<String, LocalApp>>,
@@ -220,12 +256,17 @@ pub struct Mesh {
     /// The app's store (`crate::store`) and the queue of its ordered writer.
     pub store: OnceLock<(Ctx, mpsc::UnboundedSender<Write>)>,
     /// The membership log and the settings have been read from the store.
-    loaded: tokio::sync::watch::Sender<bool>,
+    loaded: watch::Sender<bool>,
 }
 
 /// A lock that a panic elsewhere does not poison for good.
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The name of a member or a computer in the log.
+fn name_in(log: &Log, node: &str) -> String {
+    log.member(node).map(|member| member.name.clone()).or_else(|| log.machines().get(node).cloned()).unwrap_or_default()
 }
 
 fn computer_name() -> String {
@@ -253,7 +294,6 @@ impl Mesh {
         let me = Identity::load_or_create(home, &config.app)?;
         let lent = config.lends.iter().enumerate().flat_map(|(index, lent)| lent.methods.iter().map(move |method| (method.clone(), index))).collect();
         // The log and the person's choices come from the store once it answers ([`Mesh::attach`]).
-        let log = Log::default();
         let name = computer_name();
         Ok(Mesh {
             home: home.to_path_buf(),
@@ -262,13 +302,25 @@ impl Mesh {
             lent,
             options: Mutex::new(Options::default()),
             name: Mutex::new(name),
-            log: Mutex::new(log),
+            log: Mutex::new(Log::default()),
+            everyone: Mutex::new(None),
             cards: Mutex::new(HashMap::new()),
+            carded: Mutex::new(HashMap::new()),
             my_card: Mutex::new(None),
             sent_cards: Mutex::new(HashMap::new()),
-            conns: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
+            parting: Mutex::new(Vec::new()),
             heard: Mutex::new(HashMap::new()),
-            reach: Mutex::new(crate::reach::Reach::default()),
+            shared: Mutex::new(crate::machine::Shared::default()),
+            near: Mutex::new(Neighbours::default()),
+            news: Mutex::new(News::default()),
+            news_waiting: Notify::new(),
+            contacts_changed: AtomicBool::new(false),
+            passing: Arc::new(Passing::default()),
+            server: Mutex::new(String::new()),
+            offers: Mutex::new(Vec::new()),
+            compared: watch::channel(false).0,
+            itself: OnceLock::new(),
             spared: std::sync::atomic::AtomicU32::new(0),
             endpoint: OnceLock::new(),
             router: OnceLock::new(),
@@ -280,7 +332,7 @@ impl Mesh {
             handed: Mutex::new(BTreeMap::new()),
             event_subs: Mutex::new(Vec::new()),
             placements: crate::place::Placements::default(),
-            links: crate::projects::Links::default(),
+            windows: crate::projects::Links::default(),
             claims: crate::claims::Claims::default(),
             local: Mutex::new(HashMap::new()),
             services: crate::services::Services::default(),
@@ -292,7 +344,7 @@ impl Mesh {
             load_changed: AtomicBool::new(false),
             refused: Mutex::new(Vec::new()),
             store: OnceLock::new(),
-            loaded: tokio::sync::watch::channel(false).0,
+            loaded: watch::channel(false).0,
         })
     }
 
@@ -322,8 +374,7 @@ impl Mesh {
                 }
             };
             let machine = loaded.machine.clone();
-            let persisted = loaded.entries.clone();
-            mesh.apply_loaded(loaded);
+            let persisted = mesh.apply_loaded(loaded);
             tokio::spawn(store::run_writer(call.clone(), machine, persisted, rx));
             // What the person shares (members, guests, sites) is read once the store answers.
             match store::load_sharing(&call).await {
@@ -331,28 +382,27 @@ impl Mesh {
                 Err(error) => tracing::warn!(error = %error.message, "the shares could not be read; nothing is shared until the mesh starts again"),
             }
             mesh.sync_machine().await;
-            mesh.reach_all();
+            mesh.start_over();
         });
     }
 
-    fn apply_loaded(&self, loaded: store::Loaded) {
+    fn apply_loaded(&self, loaded: store::Loaded) -> store::Persisted {
         if let Some(name) = loaded.name {
             *lock(&self.name) = name;
         }
         self.lend.store(loaded.lend, Ordering::SeqCst);
         *lock(&self.refused) = loaded.refused;
-        let mut log = Log { entries: loaded.entries };
-        if let Err(error) = log.validate() {
-            tracing::warn!(%error, "the membership log is not valid; starting from the valid prefix");
-        }
+        let log = Log::stored(loaded.entries);
         let members = log.members().len();
+        let persisted = store::Persisted::of(&log);
         *lock(&self.log) = log;
-        self.heard_loaded(loaded.heard);
+        self.memory_loaded(loaded.known);
         tracing::info!(members, "the membership was read from the store");
         self.loaded.send_replace(true);
         self.save_log();
         *lock(&self.my_card) = None;
         self.notify("members");
+        persisted
     }
 
     /// The log and the settings are read.
@@ -367,6 +417,11 @@ impl Mesh {
             Ok(Ok(_)) => Ok(()),
             _ => Err(RpcError::new(codes::UNAVAILABLE, "the mesh is still reading its membership from the memory plugin; try again in a moment")),
         }
+    }
+
+    /// This mesh as the background work holds it; `None` before its network part started.
+    pub(crate) fn arc(&self) -> Option<Arc<Mesh>> {
+        self.itself.get().and_then(Weak::upgrade)
     }
 
     /// Queue a write for the store (kept in order until the store takes it).
@@ -393,23 +448,37 @@ impl Mesh {
     // --- membership ----------------------------------------------------------------------------
 
     /// The network's members and the apps on this machine (`local`).
-    pub fn members(&self) -> BTreeMap<String, Member> {
-        let mut members = lock(&self.log).members();
+    pub fn members(&self) -> Arc<BTreeMap<String, Member>> {
+        let logged = lock(&self.log).members().clone();
+        let mut everyone = lock(&self.everyone);
+        if let Some((of, all)) = &*everyone
+            && Arc::ptr_eq(of, &logged)
+        {
+            return all.clone();
+        }
+        let mut all = logged.clone();
         for app in lock(&self.local).values() {
-            match members.get_mut(&app.node) {
-                Some(member) => member.local = true,
+            match logged.get(&app.node) {
+                Some(member) => drop(Arc::make_mut(&mut all).insert(app.node.clone(), Member { local: true, ..member.clone() })),
                 None => {
                     if let Some(member) = local_member(app) {
-                        members.insert(app.node.clone(), member);
+                        Arc::make_mut(&mut all).insert(app.node.clone(), member);
                     }
                 }
             }
         }
-        members
+        *everyone = Some((logged, all.clone()));
+        all
     }
 
     pub fn member(&self, node: &str) -> Option<Member> {
-        self.members().remove(node)
+        self.members().get(node).cloned()
+    }
+
+    /// The software a member runs: as its card says, else its contact.
+    pub fn software_of(&self, node: &str) -> Option<String> {
+        let carded = lock(&self.cards).get(node).map(|card| card.software.clone());
+        carded.or_else(|| self.contact(node).map(|contact| contact.software)).filter(|software| !software.is_empty())
     }
 
     /// A member in the signed log (not only an app on this machine).
@@ -445,11 +514,12 @@ impl Mesh {
             *local = found;
             gone
         };
+        *lock(&self.everyone) = None;
         for node in gone {
             if !self.in_log(&node)
-                && let Some(connection) = lock(&self.conns).remove(&node)
+                && let Some(link) = lock(&self.links).remove(&node)
             {
-                connection.close(5u32.into(), b"gone");
+                link.connection.close(5u32.into(), b"gone");
             }
         }
         self.notify("members");
@@ -476,104 +546,84 @@ impl Mesh {
         self.in_log(node) || self.is_local(node)
     }
 
-    pub fn log_entries(&self) -> Vec<Entry> {
-        lock(&self.log).entries.clone()
+    /// Read the membership log without copying it. `read` runs under the log's lock: it must not
+    /// wait on anything.
+    pub fn read_log<R>(&self, read: impl FnOnce(&Log) -> R) -> R {
+        read(&lock(&self.log))
     }
 
-    /// The log as it stands now, to the store (this node's software with it), and to the shared
-    /// folder while it is a network or this app was just taken out of one (`crate::machine`), so
-    /// the other apps on this computer follow even when they start later.
+    /// What changed in the log goes to the store, and this node's software with it. The other apps
+    /// on this computer get it from the shared folder with the next round ([`crate::machine`]), or at
+    /// once when this app joined or left a network ([`Mesh::leave_for_apps`]).
     pub(crate) fn save_log(&self) {
         if !self.loaded() {
             return;
         }
-        let entries = lock(&self.log).entries.clone();
-        if self.network().is_some() || !self.in_log(&self.me.hex()) {
-            crate::machine::write_log(&Log { entries: entries.clone() });
+        let unsaved = lock(&self.log).unsaved();
+        if let Some((reset, entries)) = unsaved {
+            self.write(Write::Log { reset, entries });
+            self.write(Write::Software(self.me.hex(), self.config.software.clone()));
         }
-        self.write(Write::Log(entries));
-        self.write(Write::Software(self.me.hex(), self.config.software.clone()));
     }
 
     /// This node founds its own cortex (the first member, with every grant) when it has none.
     fn ensure_founded(&self) {
         let mut log = lock(&self.log);
         if !log.founded() {
-            let addrs = self.my_addr().map(|addr| serde_json::to_string(&addr).unwrap_or_default()).into_iter().collect();
-            log.append(&self.me, "add", &self.me.hex(), &self.name(), addrs);
+            log.append(&self.me, "add", &self.me.hex(), &self.name());
             drop(log);
             self.save_log();
         }
     }
 
-    /// The inviter's admission of a joiner: an `add` entry signed here, the whole log back.
-    pub fn admit(&self, record: &JoinerRecord) -> Result<Vec<Entry>, String> {
+    /// The inviter's admission of a joiner: an `add` entry signed here; the id of the network.
+    pub fn admit(&self, record: &JoinerRecord) -> Result<String, String> {
         if !self.loaded() {
             return Err("this computer is still reading its membership".to_owned());
         }
         self.ensure_founded();
-        let mut log = lock(&self.log);
-        if !log.is_member(&self.me.hex()) {
-            return Err("this node is not a member of its own cortex".to_owned());
-        }
-        if !log.is_member(&record.node) {
-            log.append(&self.me, "add", &record.node, &record.name, record.addrs.clone());
-        }
-        let entries = log.entries.clone();
-        drop(log);
-        self.save_log();
-        self.notify("members");
-        Ok(entries)
-    }
-
-    /// A joiner takes the inviter's log as its own cortex. One already in a network with other
-    /// members links that network in (`Log::link`): the caller pushes the log, and every member
-    /// of both ends up on it (`Mesh::log_received`).
-    pub fn adopt_log(&self, entries: Vec<Entry>) -> Result<(), String> {
-        let mut candidate = Log { entries };
-        candidate.validate()?;
-        if !candidate.is_member(&self.me.hex()) {
-            return Err("the other side did not admit this node".to_owned());
-        }
-        {
+        let network = {
             let mut log = lock(&self.log);
-            let alone = log.members().len() <= 1;
-            if log.founded() && !alone && log.entries.first() != candidate.entries.first() {
-                candidate.link(&self.me, &log);
+            if !log.is_member(&self.me.hex()) {
+                return Err("this node is not a member of its own cortex".to_owned());
             }
-            *log = candidate;
-        }
+            if !log.is_member(&record.node) {
+                log.append(&self.me, "add", &record.node, &record.name);
+            }
+            log.id().unwrap_or_default().to_owned()
+        };
         self.save_log();
         self.notify("members");
-        Ok(())
+        Ok(network)
     }
 
     /// The network this node is on, as the log stands: the founder's name and the first entry's
     /// hash as its id; none while alone.
     pub fn network(&self) -> Option<cortex_protocol::contracts::mesh::Network> {
         let log = lock(&self.log);
-        let first = log.entries.first()?;
-        let members = log.members();
-        if members.len() < 2 {
+        let first = log.entries().first()?;
+        let members = log.members().len();
+        if members < 2 {
             return None;
         }
-        Some(cortex_protocol::contracts::mesh::Network { id: first.hash()[..10].to_owned(), founder: first.name.clone(), founded_ms: first.ts_ms, members: members.len() as u32 })
+        Some(cortex_protocol::contracts::mesh::Network { id: log.id()?.get(..10)?.to_owned(), founder: first.name.clone(), founded_ms: first.ts_ms, members: members as u32 })
     }
 
     /// Forget the network: the log goes, every connection closes, nothing borrowed or placed
     /// stays. The node is alone again and can be invited into another network.
     pub(crate) fn forget_network(&self) {
-        {
-            let mut log = lock(&self.log);
-            *log = Log::default();
-        }
+        self.leave_for_apps();
+        self.drop_log();
         self.save_log();
-        let conns: Vec<(String, Connection)> = lock(&self.conns).drain().collect();
-        for (_, connection) in conns {
-            connection.close(4u32.into(), b"left");
+        let links: Vec<Link> = lock(&self.links).drain().map(|(_, link)| link).chain(lock(&self.parting).drain(..).map(|(_, link)| link)).collect();
+        for link in links {
+            link.connection.close(4u32.into(), b"left");
         }
+        *lock(&self.news) = News::default();
+        self.refresh_ways();
         lock(&self.event_subs).clear();
         lock(&self.cards).clear();
+        lock(&self.carded).clear();
         let borrowed: Vec<String> = lock(&self.borrows).keys().cloned().collect();
         for category in borrowed {
             self.stop_borrow(&category);
@@ -598,108 +648,43 @@ impl Mesh {
                 let computer = log.computer_of(&me);
                 match crate::machine::identity().filter(|machine| computer.contains(&machine.hex())) {
                     Some(machine) => {
-                        let (members, machines) = (log.members(), log.machines());
                         for node in &computer {
-                            let named = members.get(node).map(|member| member.name.clone()).or_else(|| machines.get(node).cloned()).unwrap_or_default();
-                            log.append(machine, "revoke", node, &named, Vec::new());
+                            let named = name_in(&log, node);
+                            log.append(machine, "revoke", node, &named);
                         }
                     }
                     None => {
-                        log.append(&self.me, "revoke", &me, &name, Vec::new());
+                        log.append(&self.me, "revoke", &me, &name);
                     }
                 }
             }
             self.save_log();
-            self.push_log().await;
+            self.spread_log(None).await;
         }
         self.forget_network();
     }
 
-    /// A member's copy of the log arrived.
-    pub fn log_received(&self, entries: Vec<Entry>) -> Result<bool, String> {
-        if !self.loaded() {
-            return Err("this computer is still reading its membership".to_owned());
+    /// Close the connections with the nodes that are no longer members.
+    pub(crate) fn close_removed(&self) {
+        let Some(mesh) = self.arc() else { return };
+        let members = self.members();
+        let gone: Vec<(String, iroh::endpoint::Connection)> = lock(&self.links).iter().filter(|(node, _)| !members.contains_key(*node)).map(|(node, link)| (node.clone(), link.connection.clone())).collect();
+        for (node, connection) in gone {
+            connection.close(3u32.into(), b"revoked");
+            mesh.disconnected(&node, &connection);
         }
-        let merged = lock(&self.log).merge(&self.me, entries.clone());
-        let changed = match merged {
-            Ok(changed) => changed,
-            Err(error) => self.take_link(entries).ok_or(error)?,
-        };
-        if changed && !self.in_log(&self.me.hex()) {
-            // Taken out by a member: this node is alone again.
-            tracing::info!("this computer was removed from its network");
-            self.forget_network();
-            return Ok(true);
-        }
-        if changed {
-            self.save_log();
-            self.notify("members");
-            // A revoked member loses its connection.
-            let members = self.members();
-            let gone: Vec<String> = lock(&self.conns).keys().filter(|node| !members.contains_key(*node)).cloned().collect();
-            for node in gone {
-                if let Some(connection) = lock(&self.conns).remove(&node) {
-                    connection.close(3u32.into(), b"revoked");
-                }
-            }
-        }
-        Ok(changed)
     }
 
-    /// A member's log of another network: when it took this node's network in (`Log::link`), this
-    /// node moves onto it, carrying over the members it holds that the other does not; when this
-    /// node's network took the other in, the copy is an old one and changes nothing. Two networks
-    /// that took each other in at once settle on the one with the smaller id. None: unrelated.
-    fn take_link(&self, entries: Vec<Entry>) -> Option<bool> {
-        let mut candidate = Log { entries };
-        candidate.validate().ok()?;
-        let mut log = lock(&self.log);
-        let (mine, theirs) = (log.id()?, candidate.id()?);
-        let they_took_mine = candidate.linked(&mine);
-        if log.linked(&theirs) && !(they_took_mine && theirs < mine) {
-            return Some(false);
-        }
-        if !they_took_mine || !candidate.is_member(&self.me.hex()) {
-            return None;
-        }
-        candidate.carry_over(&self.me, &log);
-        *log = candidate;
-        tracing::info!("this network was linked into another; every member of both is on it now");
-        Some(true)
-    }
-
-    // --- connections ---------------------------------------------------------------------------
-
-    pub fn connection(&self, node: &str) -> Option<Connection> {
-        lock(&self.conns).get(node).cloned()
-    }
-
-    pub fn connections(&self) -> HashMap<String, Connection> {
-        lock(&self.conns).clone()
-    }
-
-    pub fn connected(&self, node: &str, connection: Connection) {
-        lock(&self.conns).insert(node.to_owned(), connection);
-        self.heard_now(node);
+    /// The last connection with a member ended: what lived on it is over.
+    pub(crate) fn gone(self: &Arc<Self>, node: &str) {
+        lock(&self.event_subs).retain(|sub| sub.node != node);
+        lock(&self.sent_cards).remove(node);
+        self.stop_listening(node);
+        self.forwards_of_gone(node);
+        self.member_gone(node);
+        self.requester_gone(node);
         self.models_changed();
         self.notify("peers");
-    }
-
-    pub fn disconnected(self: &Arc<Self>, node: &str, connection: &Connection) {
-        let mut conns = lock(&self.conns);
-        if conns.get(node).is_some_and(|current| current.stable_id() == connection.stable_id()) {
-            conns.remove(node);
-            drop(conns);
-            self.heard_now(node);
-            lock(&self.event_subs).retain(|sub| sub.node != node);
-            lock(&self.sent_cards).remove(node);
-            self.stop_listening(node);
-            self.forwards_of_gone(node);
-            self.member_gone(node);
-            self.requester_gone(node);
-            self.models_changed();
-            self.notify("peers");
-        }
     }
 
     // --- cards and events ----------------------------------------------------------------------
@@ -708,8 +693,9 @@ impl Mesh {
     /// the same) is dropped: it wakes no claim and no screen, and the member is not asked again
     /// what it shares (seen: every card woke every app's screens, which read the members again).
     pub fn card_received(&self, node: &str, card: Card) {
-        let known = lock(&self.cards).get(node).map(crate::card::fingerprint);
-        if known.is_some_and(|known| known == crate::card::fingerprint(&card)) {
+        lock(&self.carded).insert(node.to_owned(), Instant::now());
+        let known = lock(&self.cards).get(node).map(|card| crate::card::fingerprint(card, true));
+        if known.is_some_and(|known| known == crate::card::fingerprint(&card, true)) {
             return;
         }
         if !card.software.is_empty() {
@@ -724,6 +710,24 @@ impl Mesh {
     /// the cards' lock: it must not wait on anything.
     pub fn read_cards<R>(&self, read: impl FnOnce(&HashMap<String, Card>) -> R) -> R {
         read(&lock(&self.cards))
+    }
+
+    /// A member's card: the one held here while the member gives it by itself (a neighbour, an app on
+    /// this computer) or it was read less than [`CARD_FRESH`] ago, else read from the member now.
+    /// `None` when it is not there.
+    pub async fn card_of(&self, node: &str) -> Option<Card> {
+        let given = self.is_local(node) || self.neighbours().iter().any(|near| near == node);
+        let fresh = given || lock(&self.carded).get(node).is_some_and(|at| at.elapsed() < CARD_FRESH);
+        let held = lock(&self.cards).get(node).cloned();
+        if fresh && held.is_some() {
+            return held;
+        }
+        self.card_of_member(node).await
+    }
+
+    /// Whether this computer runs on mains power, as its card was last built.
+    pub(crate) fn on_mains(&self) -> bool {
+        lock(&self.my_card).as_ref().is_none_or(|card| card.on_mains)
     }
 
     /// The card is built again on its next use.
@@ -914,7 +918,7 @@ impl Mesh {
     /// lock, before the log is touched, so one code admits one joiner. An exchange that ends
     /// after the window closed (another joiner was admitted on the code, the attempts ran out,
     /// the invitation expired or was replaced) is refused and nothing is added.
-    pub fn pairing_admit(&self, code: &str, record: &JoinerRecord) -> Result<Vec<Entry>, String> {
+    pub fn pairing_admit(&self, code: &str, record: &JoinerRecord) -> Result<String, String> {
         {
             let mut pairing = lock(&self.pairing);
             if !pairing.as_ref().is_some_and(|pending| pending.code == code && pending.expires_ms > now_ms()) {
@@ -959,7 +963,6 @@ impl Mesh {
 
     fn status(&self) -> MeshStatus {
         let members = self.members();
-        let conns = lock(&self.conns);
         let pairing = lock(&self.pairing).as_ref().filter(|pending| pending.expires_ms > now_ms()).map(|pending| PairCode {
             code: pending.code.clone(),
             expires_ms: pending.expires_ms,
@@ -972,7 +975,7 @@ impl Mesh {
             name: self.name(),
             addrs,
             members: members.len() as u32,
-            reachable: conns.keys().filter(|node| members.contains_key(*node)).count() as u32,
+            reachable: self.online_nodes().len() as u32,
             network: self.network(),
             pairing,
             serving,
@@ -980,7 +983,7 @@ impl Mesh {
             lend: self.lends(),
             allowed: {
                 let refused = lock(&self.refused);
-                members.keys().filter(|node| !refused.contains(*node)).cloned().collect()
+                members.keys().filter(|node| !refused.contains(node)).cloned().collect()
             },
             gateway: !lock(&self.options).gateway.is_empty(),
             handed: self.handed_now(),
@@ -1007,8 +1010,10 @@ impl Mesh {
             .collect()
     }
 
-    /// The app is closing: this app leaves the apps folder and its connections close.
+    /// The app is closing: the network hears it, this app leaves the apps folder and its
+    /// connections close.
     pub async fn stop(&self) {
+        let _ = tokio::time::timeout(GOODBYE, self.say_goodbye()).await;
         cortex_local::apps::withdraw(&self.config.software, &self.me.hex());
         if let Some(endpoint) = self.endpoint.get() {
             endpoint.close().await;
@@ -1045,33 +1050,69 @@ impl Mesh {
 
     fn peers(&self) -> PeersResult {
         let me = self.me.hex();
-        let cards = lock(&self.cards);
-        let conns = lock(&self.conns);
-        let borrows = lock(&self.borrows);
+        let online = self.online_nodes();
+        let connections = self.connections();
+        let members = self.members();
         // Which computer each member is on: the machine key the log ties it to.
-        let computers: BTreeMap<String, String> = {
+        let computers: HashMap<String, String> = {
             let log = lock(&self.log);
-            let machines = log.machines();
-            log.members().keys().filter_map(|node| log.computer_of(node).into_iter().find(|key| machines.contains_key(key)).map(|key| (node.clone(), key))).collect()
+            members.keys().filter_map(|node| Some((node.clone(), log.machine_of(node)?.to_owned()))).collect()
         };
-        let peers = self
-            .members()
-            .into_values()
+        let software: HashMap<String, String> = members.keys().filter_map(|node| Some((node.clone(), self.software_of(node)?))).collect();
+        let cards = lock(&self.cards);
+        let borrows = lock(&self.borrows);
+        let peers = members
+            .values()
             .filter(|member| member.node != me)
             .map(|member| {
-                let connection = conns.get(&member.node);
-                let (path, rtt_ms) = connection.map(Self::path_of).unwrap_or_default();
+                let node = &member.node;
+                let (path, rtt_ms) = connections.get(node).map(Self::path_of).unwrap_or_default();
+                let card = cards.get(node).cloned();
                 Peer {
-                    card: cards.get(&member.node).cloned(),
-                    reachable: connection.is_some(),
+                    software: software.get(node).cloned().unwrap_or_default(),
+                    card,
+                    reachable: online.contains(node),
                     path,
                     rtt_ms,
-                    serving: borrows.values().filter(|borrow| borrow.node == member.node).map(|borrow| borrow.category.clone()).collect(),
-                    computer: computers.get(&member.node).cloned().unwrap_or_default(),
-                    member,
+                    serving: borrows.values().filter(|borrow| borrow.node == *node).map(|borrow| borrow.category.clone()).collect(),
+                    computer: computers.get(node).cloned().unwrap_or_default(),
+                    member: member.clone(),
                 }
             })
             .collect();
+        PeersResult { peers }
+    }
+
+    /// The members `params` asks for, each with its card ([`methods::PEERS`]): the apps on this
+    /// computer, then the nearest, [`CARDS_AT_ONCE`] read at a time. One that gives no card is left
+    /// out.
+    async fn peers_asked(&self, params: PeersParams) -> PeersResult {
+        let mut result = self.peers();
+        if params.offers.is_empty() && params.software.is_empty() {
+            return result;
+        }
+        let offering: HashSet<String> = self.offering(&params.offers).into_iter().collect();
+        let offers = |peer: &Peer| params.offers.is_empty() || offering.contains(&peer.member.node) || peer.card.as_ref().is_some_and(|card| offers_in(card).iter().any(|offer| params.offers.contains(offer)));
+        result.peers.retain(|peer| peer.reachable && offers(peer) && (params.software.is_empty() || params.software.contains(&peer.software)));
+        let mut asked: HashMap<String, Peer> = result.peers.into_iter().map(|peer| (peer.member.node.clone(), peer)).collect();
+        let mut nodes: Vec<String> = asked.keys().cloned().collect();
+        self.nearest_first(&mut nodes);
+        nodes.sort_by_key(|node| !self.is_local(node));
+        let enough = if params.nearest == 0 { usize::MAX } else { params.nearest as usize };
+        let mut peers = Vec::new();
+        for group in nodes.chunks(CARDS_AT_ONCE) {
+            let read = futures_util::future::join_all(group.iter().map(|node| self.card_of(node))).await;
+            for (node, card) in group.iter().zip(read) {
+                if let (Some(card), Some(peer)) = (card, asked.remove(node)) {
+                    let (path, rtt_ms) = self.connection(node).as_ref().map(Self::path_of).unwrap_or_default();
+                    peers.push(Peer { card: Some(card), path, rtt_ms, ..peer });
+                }
+            }
+            if peers.len() >= enough {
+                peers.truncate(enough);
+                break;
+            }
+        }
         PeersResult { peers }
     }
 
@@ -1086,8 +1127,8 @@ impl Mesh {
         match method {
             methods::STATUS => to_value(&self.status()),
             methods::CARD => to_value(&self.my_card().await),
-            methods::MEMBERS => to_value(&MembersResult { members: self.members().into_values().collect() }),
-            methods::PEERS => to_value(&self.peers()),
+            methods::MEMBERS => to_value(&MembersResult { members: self.members().values().cloned().collect() }),
+            methods::PEERS => to_value(&self.peers_asked(parse_params(params)?).await),
             methods::PAIR_START => to_value(&self.pair_start()?),
             methods::PAIR_CANCEL => {
                 *lock(&self.pairing) = None;
@@ -1126,10 +1167,9 @@ impl Mesh {
                     if computer.contains(&self.me.hex()) {
                         return Err(RpcError::invalid_params("this app is on the same computer; take the computer out with Leave"));
                     }
-                    let (members, machines) = (log.members(), log.machines());
                     for node in &computer {
-                        let named = members.get(node).map(|member| member.name.clone()).or_else(|| machines.get(node).cloned()).unwrap_or_default();
-                        log.append(&self.me, "revoke", node, &named, Vec::new());
+                        let named = name_in(&log, node);
+                        log.append(&self.me, "revoke", node, &named);
                     }
                     computer
                 };
@@ -1142,12 +1182,8 @@ impl Mesh {
                     self.member_gone(node);
                 }
                 // Told before the connections close, so the revoked nodes learn it.
-                self.push_log().await;
-                for node in &gone {
-                    if let Some(connection) = lock(&self.conns).remove(node) {
-                        connection.close(3u32.into(), b"revoked");
-                    }
-                }
+                self.spread_log(None).await;
+                self.close_removed();
                 self.notify("members");
                 Ok(json!({}))
             }
@@ -1160,9 +1196,9 @@ impl Mesh {
                 *lock(&self.name) = name.clone();
                 self.write(Write::Setting(store::NAME_SETTING, json!(name)));
                 if self.in_log(&self.me.hex()) {
-                    lock(&self.log).append(&self.me, "rename", &self.me.hex(), &name, Vec::new());
+                    lock(&self.log).append(&self.me, "rename", &self.me.hex(), &name);
                     self.save_log();
-                    self.push_log().await;
+                    self.spread_log(None).await;
                 }
                 *lock(&self.my_card) = None;
                 self.notify("members");
@@ -1190,8 +1226,10 @@ impl Mesh {
                     refused.clone()
                 };
                 self.write(Write::Setting(store::REFUSED_SETTING, json!(list)));
-                // Its sidebar shows this computer's projects, or loses them, now.
-                self.push_card_to(&node).await;
+                // A member connected now sees this computer's projects, or loses them, at once.
+                if self.connection(&node).is_some() {
+                    self.push_card_to(&node).await;
+                }
                 self.notify("members");
                 to_value(&self.status())
             }
@@ -1260,7 +1298,7 @@ impl Mesh {
                 Ok(json!({}))
             }
             methods::FOLLOW => {
-                self.follow(parse_params(params)?)?;
+                self.follow(parse_params(params)?).await?;
                 Ok(json!({}))
             }
             methods::UNFOLLOW => {
@@ -1306,15 +1344,6 @@ impl Mesh {
         }
     }
 
-    /// Replace this member's recorded addresses (its endpoint address and relay URL).
-    pub fn append_addrs(&self, node: &str, addrs: Vec<String>) {
-        if !self.loaded() {
-            return;
-        }
-        let name = self.member(node).map(|member| member.name).unwrap_or_default();
-        lock(&self.log).append(&self.me, "addrs", node, &name, addrs);
-        self.save_log();
-    }
 }
 
 /// A running app of this person on this computer as a member: dialled at its loopback addresses.

@@ -19,7 +19,13 @@ tracing.workspace = true
 tokio-tungstenite.workspace = true
 futures-util = { workspace = true, features = ["sink", "std"] }
 iroh.workspace = true
+iroh-base.workspace = true
 iroh-mdns-address-lookup.workspace = true
+# A member's sealed packets passed on by a neighbour are a path of its connection (`passing.rs`): the
+# types the transport of iroh names.
+bytes.workspace = true
+n0-watcher.workspace = true
+noq-udp.workspace = true
 spake2.workspace = true
 sha2.workspace = true
 rand.workspace = true

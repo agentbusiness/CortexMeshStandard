@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cortex_mesh::Mesh;
+use cortex_mesh::live::{Connection, RecvStream, SendStream};
 use cortex_protocol::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,9 +17,18 @@ pub trait Rooms: Send + Sync + 'static {
     /// The mesh this computer is on now; `None` while it is on none (no call has media then).
     fn mesh(&self) -> Option<Arc<Mesh>>;
 
-    /// The call forwarder the app's calls use; `None`: there is none, and media goes only between
-    /// the computers themselves.
-    fn forwarder(&self) -> Option<Forwarder>;
+    /// The call forwarder `call` of `room` uses; `None`: there is none, and media goes only between
+    /// the computers themselves. Every computer of the call answers the same one, or they hand
+    /// nothing on to each other. `tried`: how many could not be reached one after the other; the app
+    /// names its next one, beginning again after its last.
+    fn forwarder(&self, room: &str, call: &str, tried: u32) -> Option<Forwarder>;
+
+    /// A member asks this computer to hand on a call's media, as the app named it there
+    /// ([`Forwarder::Member`]). An app that does runs the forwarder in itself
+    /// (`cortex_call_forwarder::Forwarding`); any other closes the connection.
+    fn forward(&self, joined: Joined) {
+        joined.connection.close(4u32.into(), b"no forwarder");
+    }
 
     /// Everyone the app knows in `call` of `room` now and on which computer, as this computer
     /// sees it; empty when `call` is not the room's call (any more). Read often and under no
@@ -49,11 +59,24 @@ pub trait Rooms: Send + Sync + 'static {
     fn happened(&self, room: &str, call: &str, event: Event<'_>);
 }
 
-/// Where the call forwarder is: its id, and the relay it is found through.
+/// Where the call forwarder is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Forwarder {
-    pub id: String,
-    pub relay: String,
+pub enum Forwarder {
+    /// A program of its own: its id, and the relay it is found through. It is used only while this
+    /// computer's mesh uses that relay.
+    Program { id: String, relay: String },
+    /// A member of the mesh that hands calls on ([`Rooms::forward`]).
+    Member(String),
+}
+
+/// A connection on which a member joined a call's forwarding: the call's name there
+/// ([`crate::forward_room`]), and the control stream with what was read past its first line.
+pub struct Joined {
+    pub room: String,
+    pub connection: Connection,
+    pub send: SendStream,
+    pub recv: RecvStream,
+    pub pending: Vec<u8>,
 }
 
 /// One participant the app knows in a call.

@@ -266,10 +266,11 @@ impl Mesh {
 
     // --- asking --------------------------------------------------------------------------------
 
-    /// The running apps members share with this computer (one member's, or every reachable one's).
+    /// The running apps members share with this computer (one member's, or of every
+    /// one that is there and says it shares some).
     pub async fn preview_list(&self, member: &str) -> Result<PreviewsResult, RpcError> {
         let nodes: Vec<String> = if member.trim().is_empty() {
-            self.connections().into_keys().filter(|node| !self.local_only(node)).collect()
+            self.offering(&[cortex_protocol::contracts::mesh::offers::PREVIEWS.to_owned()])
         } else {
             vec![self.resolve_node(member).ok_or_else(|| RpcError::not_found("no such member"))?]
         };
@@ -313,8 +314,8 @@ impl Mesh {
     pub async fn preview_open(self: &Arc<Self>, params: PreviewOpenParams) -> Result<PreviewOpen, RpcError> {
         let node = self.resolve_node(&params.member).ok_or_else(|| RpcError::not_found("no such member"))?;
         let name = self.member(&node).map(|member| member.name).unwrap_or_else(|| "The computer".to_owned());
-        if self.connection(&node).is_none() {
-            return Err(RpcError::new(codes::UNAVAILABLE, format!("{name} is not reachable now")).retryable());
+        if !self.online(&node) {
+            return Err(self.unreachable(&node));
         }
         let listed = self.preview_list(&node).await?.previews;
         let preview =

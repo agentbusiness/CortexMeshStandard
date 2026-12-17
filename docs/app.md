@@ -36,6 +36,15 @@ frame's port, and pages open in the frame's window.
 It implements `Host`: its options, its calls (`model.*`, the `frame.*` the card reads, the
 `memory@1` methods the mesh keeps its records through, its shared services), its events, and
 whichever of the optional hooks it serves (`amend_card`, `route`, `window_ticket`, `serve_window`,
-`show_page`, `close_page`, `serve_live`). It makes `Mesh::new(config, home)`, attaches its host
+`show_page`, `close_page`, `serve_live`, `news`, `server_stands`). It makes `Mesh::new(config, home)`, attaches its host
 (`Mesh::attach`), starts the network (`Mesh::start_net`), hands its events to `Mesh::heard` and its
 `mesh.*` calls to `Mesh::handle`, and calls `Mesh::stop` when it closes.
+
+## Members in a large network
+
+An app is connected to a few members, not to all. It asks `Mesh::online(node)` whether a member is
+there and calls it with `Mesh::call_member`, which connects when there is no connection. It never
+reads "connected" (`Mesh::connection`, `Mesh::connections`) as "there", and never asks every member
+in turn: what everyone should know is news (`Mesh::publish_news`, at most 8 KB an item), who offers
+something is `Mesh::offering`, and a member's card is `Mesh::card_of`. `Mesh::members` is shared, not
+copied.

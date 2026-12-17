@@ -33,6 +33,7 @@ function where(path: string): string {
   if (path === 'lan') return 'LAN';
   if (path === 'relay') return 'RELAY';
   if (path === 'direct') return 'DIRECT';
+  if (path === 'passed') return 'PASSED ON';
   return '';
 }
 

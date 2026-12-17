@@ -27,7 +27,11 @@ holds and its calls stay on this computer again.
   when there is none.
 - Every model with one of the claim's tags counts. A model's family is never a reason to pass it
   by.
-- A claim that finds nothing free waits at every model it could use; the first grant wins.
+- A claim asks this computer and the members connected to it first. When none is free it asks others
+  whose contact says they lend for the tag, the nearest first, 6 at a time and at most 18.
+- A claim that finds nothing free waits at every model it could use; the first grant wins. Where
+  many lend, it waits at the best 6 and looks for a free one elsewhere every 10 seconds, keeping its
+  place in time.
 - A model the claim's tags allow that another app on this computer already has loaded is used
   before this app loads its own.
 - This computer comes first in every case: a free model here (this app's own, the one it hands

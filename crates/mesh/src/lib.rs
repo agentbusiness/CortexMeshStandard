@@ -23,14 +23,17 @@ pub mod images;
 #[cfg(target_os = "macos")]
 pub mod keychain;
 pub mod live;
+mod log_exchange;
 pub mod machine;
 pub mod members;
+mod neighbours;
 pub mod net;
+pub mod news;
 pub mod pairing;
+mod passing;
 pub mod person;
 pub mod place;
 pub mod projects;
-mod reach;
 pub mod service;
 pub mod services;
 pub mod shares;

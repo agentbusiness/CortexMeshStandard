@@ -1,7 +1,8 @@
 # The relay and the call forwarder
 
 Computers of a mesh talk to each other directly whenever they can. When they cannot (an office
-firewall, a mobile or hotel network), everything between them goes through a relay: iroh's own
+firewall, a mobile or hotel network), a neighbour of both passes their packets on
+([discovery](discovery.md), *The way to a member*), and where there is none they go through a relay: iroh's own
 relay server (`iroh-relay`), at the version of `iroh` the SDK's `Cargo.lock` names, so the relay and
 the apps speak the same protocol. A relay carries traffic that is already encrypted end to end
 between the two computers; it holds no key that reads it. Which relays an app uses is the app's
@@ -66,8 +67,14 @@ Its other settings come from the environment:
 - **A computer that lost track is told again.** One that gets media under a number it cannot
   place asks `members_again {}`, and it alone is told who is in the call (`members`).
 
-An app names the forwarder its calls use (`Rooms::forwarder`): its id and the relay it is found
-through. An app with none keeps its calls between its computers.
+An app names the forwarder its calls use (`Rooms::forwarder`): a program, by its id and the relay it
+is found through, or a member of the mesh. An app with none keeps its calls between its computers.
+
+**A member as the forwarder.** An app that runs on a computer that is always on can forward there
+itself: it keeps one `cortex_call_forwarder::Forwarding` and gives it each connection
+`Rooms::forward` is handed. It is the same forwarder, with no program, port or key of its own: the
+mesh lets in its members only, over their live connections. Which computer forwards a call is the
+app's to choose, and to tell every computer of the call.
 
 In its log: each computer that joins or leaves a call's forwarding, by the first characters of
 its id and of the room's digest.

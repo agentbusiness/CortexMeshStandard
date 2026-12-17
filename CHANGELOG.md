@@ -1,5 +1,48 @@
 # Changelog
 
+## 3.0.0
+
+A network of any size, without a server. **Every app must be updated: versions before 3 cannot talk
+to this one.** A computer keeps its identity, its network and its members.
+
+- **A computer keeps a few neighbours instead of a connection with everyone** (`cortex-mesh`;
+  `docs/discovery.md`). Six, two of them always on when there are such; every other member is
+  dialed when it is needed and let go two minutes after. Before, each computer held a connection with
+  every member and dialed the rest.
+- **An address book everyone holds.** Each computer says how it is reached and what it offers; the
+  signed item goes from neighbour to neighbour. `Mesh::online`, `Mesh::contact`, `Mesh::offering`.
+  `Mesh::reach_by` connects by contacts the app kept, before the membership is read.
+- **News**: an app says something short to the whole network (`Mesh::publish_news`, `Host::news`).
+- **Members pass packets on** for two computers that cannot reach each other, sealed between the two.
+  The relay is used where no member can.
+- **Steady computers are learned** from this computer's own connections and preferred. Computers the
+  app marks as always on (`Mesh::set_server`, `Host::server_stands`) take up to 400 neighbours.
+- **Calls go over a computer of the network** (`cortex-call`, `cortex-call-forwarder`). A member that
+  is always on can hand a call's media on inside its app (`Forwarding`, `Rooms::forward`,
+  `Forwarder::Member`); a computer that cannot reach it takes the next forwarder the app names and
+  moves back when it can. One computer may name 1024 listeners, 256 before.
+- **`mesh.peers` finds who can do something**: `offers`, `software` and `nearest` give the members that
+  are there with it, each with its card. Without them it gives every member, with the cards held here
+  (neighbours and apps on the same computer), no longer everyone's; `Peer::software` is always said.
+- **The membership log is a set**: members that write at the same moment lose nothing, and only what
+  a copy lacks travels. Logs of earlier versions are read as they are.
+- **Joining reads the log in parts**, without a deadline (`cortex/pair/3`).
+- **A claim asks the nearest lenders first**, 6 at a time, instead of every member at once.
+- **The path `passed`**. Cards go to neighbours and to the apps on the same
+  computer; `Mesh::card_of` reads another member's.
+- **Breaking in the API**: `Rooms::forwarder` takes the room, the call and how many were tried, and
+  `Forwarder` is an enum; `Mesh::members` returns a shared map; `Mesh::open_window` returns a
+  `Window` that holds its connection; `Log`'s entries are read with `Log::entries`
+  (`Mesh::read_log`); `Mesh::link`'s ports are in `Mesh::windows`; `Mesh::follow` is async;
+  `Log::append` takes no addresses; `Mesh::append_addrs`, `Mesh::push_log` and `Mesh::reach_all` are
+  gone.
+- **On the wire**: `cortex/frame/2`, `cortex/pair/3`, `cortex/live/2`; `mesh.log.heads`,
+  `mesh.log.pull`, `mesh.log.put`, `mesh.log.changed`, `mesh.near`, `mesh.news`,
+  `mesh.news.compare`, `mesh.news.get`; `mesh.log.push` and `mesh.reached` are gone. The setting
+  `mesh.known` takes the place of `mesh.heard`.
+- What an app must do: ask `mesh.peers` for what it looks for instead of reading every card, call a member without asking first whether it is connected, ask `Mesh::online`
+  whether it is there, and keep the setting `mesh.known`.
+
 ## 2.6.0
 
 Everyone in a call sees everyone, whatever each pair of computers knows of the other or can reach.

@@ -9,6 +9,9 @@
 //! (`<software>/forward/1`, [`cortex_call::forward_alpn`]). That app is fixed when its forwarder
 //! is built: the app's forwarder binary is one call, `cortex_call_forwarder::main("<software>")`.
 //!
+//! A member of the mesh can be the forwarder too, inside the app and over the mesh's live
+//! connections ([`Forwarding`]): everything below is the same.
+//!
 //! - **Control**, the first two-way stream, as lines of JSON ([`cortex_call::ForwardLine`]): the
 //!   computer joins a call by a name only the call's computers can work out, and says which
 //!   computers its media is for; the forwarder says who is in the call and the number each one's
@@ -31,6 +34,7 @@ mod carry;
 mod downlink;
 mod forward_frame;
 mod forward_voice;
+mod forwarding;
 mod handler;
 mod join_room;
 mod leave_room;
@@ -48,6 +52,8 @@ mod watch_down;
 mod write_lines;
 mod write_video;
 
+pub use forwarding::Forwarding;
+
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -63,7 +69,7 @@ use tokio::sync::mpsc;
 pub(crate) const LARGEST_FRAME: usize = 8 * 1024 * 1024;
 /// The longest name of a call, and the most computers one may name as its listeners.
 pub(crate) const LONGEST_ROOM: usize = 128;
-pub(crate) const MOST_LISTENERS: usize = 256;
+pub(crate) const MOST_LISTENERS: usize = 1024;
 
 /// Everything the forwarder holds.
 pub(crate) struct Forwarder {

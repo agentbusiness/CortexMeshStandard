@@ -23,7 +23,7 @@ pub(super) async fn peer_line(calls: &Calls, room: &str, node: &str, generation:
         ControlLine::Key { seal, sign } => HubCommand::PeerKey { node, generation, seal, sign },
         ControlLine::KeyAgain => HubCommand::PeerKeyAgain { node, generation },
         ControlLine::Large { participants } => HubCommand::PeerLarge { node, generation, participants },
-        ControlLine::Hello { .. } => return Ok(None),
+        ControlLine::Hello { .. } | ControlLine::Join { .. } => return Ok(None),
         line @ (ControlLine::Control { .. } | ControlLine::ControlState { .. } | ControlLine::Input { .. } | ControlLine::Signal { .. }) => HubCommand::PeerControl { node, generation, line },
     }))
 }

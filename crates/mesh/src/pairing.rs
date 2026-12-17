@@ -1,13 +1,15 @@
 //! Pairing: two nodes that share a four-word code become members of one cortex.
 //!
-//! The joiner opens a `cortex/pair/2` connection to a candidate (found on the LAN by mDNS, or
+//! The joiner opens a `cortex/pair/3` connection to a candidate (found on the LAN by mDNS, or
 //! named by the invitation's ticket) and both run SPAKE2 over the code: the short code becomes a
 //! strong shared key, and a wrong code leaves the two with different keys, which the confirmation
 //! step shows. The confirmation also covers the two connection keys, each as the other side of
 //! this very connection presents it: a computer passing the exchange along between the two has a
 //! key of its own on both connections, so the two confirmations differ and nobody is admitted.
 //! Then the joiner sends its signed record (id, name), which must be the key of the connection it
-//! arrives on, and the inviter answers with the membership log extended by it.
+//! arrives on, and the inviter adds it to the membership log and answers with the network's id. The
+//! joiner then connects as the member it is now and reads the log (`net::join`), however long that
+//! takes: the log of a large network is many megabytes.
 //!
 //! One invitation takes three attempts and admits one joiner, however many connections open at
 //! once. A connection claims an attempt before anything is exchanged (`Mesh::claim_pairing`): while
@@ -20,13 +22,12 @@
 //! before anything is added to the log.
 
 use crate::identity::{Identity, verify};
-use crate::members::{Entry, Log};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity as PakeIdentity, Password, Spake2};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const ALPN: &[u8] = b"cortex/pair/2";
+pub const ALPN: &[u8] = b"cortex/pair/3";
 const JOINER: &[u8] = b"cortex-joiner";
 const INVITER: &[u8] = b"cortex-inviter";
 
@@ -34,7 +35,6 @@ const INVITER: &[u8] = b"cortex-inviter";
 pub struct JoinerRecord {
     pub node: String,
     pub name: String,
-    pub addrs: Vec<String>,
     /// Hex signature by `node` over `node|name`.
     pub sig: String,
 }
@@ -42,8 +42,11 @@ pub struct JoinerRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InviterAnswer {
     pub ok: bool,
+    #[serde(default)]
     pub reason: String,
-    pub entries: Vec<Entry>,
+    /// The id of the network the joiner is in now.
+    #[serde(default)]
+    pub network: String,
 }
 
 async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<(), String> {
@@ -78,8 +81,8 @@ fn confirmation(key: &[u8], role: &[u8], joiner: &str, inviter: &str) -> Vec<u8>
 }
 
 /// The joiner's side on an open stream: PAKE, confirmation, record, answer. `inviter` is the key
-/// of the connection's other end, in hex.
-pub async fn join<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, code: &str, me: &Identity, inviter: &str, name: &str, addrs: Vec<String>) -> Result<Vec<Entry>, String> {
+/// of the connection's other end, in hex. The id of the network this node was let into.
+pub async fn join<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, code: &str, me: &Identity, inviter: &str, name: &str) -> Result<String, String> {
     let (state, outbound) = Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &PakeIdentity::new(JOINER), &PakeIdentity::new(INVITER));
     write_frame(stream, &outbound).await?;
     let inbound = read_frame(stream, 64).await?;
@@ -91,13 +94,13 @@ pub async fn join<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, code:
         return Err("the code did not match".to_owned());
     }
     let sig = hex::encode(me.sign(format!("{node}|{name}").as_bytes()));
-    let record = JoinerRecord { node, name: name.to_owned(), addrs, sig };
+    let record = JoinerRecord { node, name: name.to_owned(), sig };
     write_frame(stream, &serde_json::to_vec(&record).map_err(|e| e.to_string())?).await?;
-    let answer: InviterAnswer = serde_json::from_slice(&read_frame(stream, 4 * 1024 * 1024).await?).map_err(|e| e.to_string())?;
+    let answer: InviterAnswer = serde_json::from_slice(&read_frame(stream, 16 * 1024).await?).map_err(|e| e.to_string())?;
     if !answer.ok {
         return Err(answer.reason);
     }
-    Ok(answer.entries)
+    Ok(answer.network)
 }
 
 /// The inviter's side: PAKE and confirmation with the code of the attempt this connection
@@ -109,7 +112,7 @@ pub async fn invite<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     code: &str,
     me: &str,
     joiner: &str,
-    admit: impl FnOnce(&JoinerRecord) -> Result<Vec<Entry>, String>,
+    admit: impl FnOnce(&JoinerRecord) -> Result<String, String>,
 ) -> Result<JoinerRecord, String> {
     let inbound = read_frame(stream, 64).await?;
     let (state, outbound) = Spake2::<Ed25519Group>::start_b(&Password::new(code.as_bytes()), &PakeIdentity::new(JOINER), &PakeIdentity::new(INVITER));
@@ -130,17 +133,12 @@ pub async fn invite<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         return Err("the joiner's record is not signed by its key".to_owned());
     }
     let answer = match admit(&record) {
-        Ok(entries) => InviterAnswer { ok: true, reason: String::new(), entries },
-        Err(reason) => InviterAnswer { ok: false, reason, entries: Vec::new() },
+        Ok(network) => InviterAnswer { ok: true, reason: String::new(), network },
+        Err(reason) => InviterAnswer { ok: false, reason, network: String::new() },
     };
     write_frame(stream, &serde_json::to_vec(&answer).map_err(|e| e.to_string())?).await?;
     if !answer.ok {
         return Err(answer.reason);
     }
     Ok(record)
-}
-
-/// Whether a log already holds the node (a second pairing of the same computer changes nothing).
-pub fn already_member(log: &Log, node: &str) -> bool {
-    log.is_member(node)
 }

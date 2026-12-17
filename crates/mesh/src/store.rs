@@ -10,7 +10,9 @@
 //!   this node is no longer in is retired (`left`), with its members.
 //! - **The person's choices**: `memory.settings` (global scope) `mesh.name` (string),
 //!   `mesh.lend` (boolean) and `mesh.refused` (the node ids of the members switched off: every
-//!   other member may work here; the list of earlier versions, `mesh.allowed`, is no longer read).
+//!   other member may work here).
+//! - **What this computer remembers of members** (`crate::neighbours`): the setting `mesh.known`,
+//!   written at most every ten minutes.
 //!
 //! **Start order.** The memory plugin may answer later than the mesh starts. Until it does, the
 //! mesh runs on what it holds in memory: the network endpoint starts at once, so apps on this
@@ -50,11 +52,12 @@
 
 use crate::host::Ctx;
 use crate::members::{Entry, Log};
+use crate::neighbours::Remembered;
 use cortex_protocol::contracts::graph::methods;
 use cortex_protocol::contracts::records::methods::{SETTINGS_GET, SETTINGS_SET};
 use cortex_protocol::{RpcError, codes};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -65,8 +68,8 @@ pub const MEMBERS_TOPIC: &str = "mesh.members";
 pub const NAME_SETTING: &str = "mesh.name";
 pub const LEND_SETTING: &str = "mesh.lend";
 pub const REFUSED_SETTING: &str = "mesh.refused";
-/// When each member was last connected, ms, by node ([`crate::reach`]).
-pub const HEARD_SETTING: &str = "mesh.heard";
+/// What this computer remembers of members, by node ([`crate::neighbours`]).
+pub const KNOWN_SETTING: &str = "mesh.known";
 
 /// The membership stream is kept as long as the store keeps anything.
 const MEMBERS_DAYS: u32 = 3650;
@@ -105,8 +108,8 @@ pub struct Loaded {
     pub lend: bool,
     /// Members switched off; every other member may work here.
     pub refused: Vec<String>,
-    /// When each member was last connected, ms.
-    pub heard: std::collections::HashMap<String, u64>,
+    /// What this computer remembers of members.
+    pub(crate) known: HashMap<String, Remembered>,
     /// The log as the stream replays (before validation: what the stream holds).
     pub entries: Vec<Entry>,
 }
@@ -149,7 +152,7 @@ pub async fn load(call: &Ctx, home: &Path) -> Result<Loaded, RpcError> {
         }
     };
     let refused: Vec<String> = get_setting(call, REFUSED_SETTING).await?.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
-    let heard = get_setting(call, HEARD_SETTING).await?.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+    let known = get_setting(call, KNOWN_SETTING).await?.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
     // Sharing has no switches any more: an earlier version's file of them goes.
     remove(&dir.join("shares.json"));
 
@@ -159,7 +162,7 @@ pub async fn load(call: &Ctx, home: &Path) -> Result<Loaded, RpcError> {
     let file = crate::members::log_path(home);
     if file.exists() {
         if entries.is_empty() {
-            let old = Log::load(&file).entries;
+            let old = Log::load(&file);
             if !old.is_empty() {
                 append(call, MEMBERS_TOPIC, old.iter().map(|entry| serde_json::to_value(entry).unwrap_or(Value::Null)).collect(), MEMBERS_DAYS).await?;
                 entries = read_log(call).await?;
@@ -177,7 +180,7 @@ pub async fn load(call: &Ctx, home: &Path) -> Result<Loaded, RpcError> {
     // The folder of earlier versions goes once it is empty.
     let _ = std::fs::remove_dir(&dir);
 
-    Ok(Loaded { machine, name, lend, refused, heard, entries })
+    Ok(Loaded { machine, name, lend, refused, known, entries })
 }
 
 fn remove(file: &Path) {
@@ -257,8 +260,8 @@ pub async fn read_log(call: &Ctx) -> Result<Vec<Entry>, RpcError> {
 // --- the writer --------------------------------------------------------------------------------
 
 pub enum Write {
-    /// The log as it stands now.
-    Log(Vec<Entry>),
+    /// Entries the store lacks; `reset`: they take the place of the log it holds.
+    Log { reset: bool, entries: Vec<Entry> },
     /// A member's software, from its card (written once per value).
     Software(String, String),
     /// A setting's new value.
@@ -308,36 +311,45 @@ pub async fn load_sharing(call: &Ctx) -> Result<Sharing, RpcError> {
     Ok(sharing)
 }
 
-/// The ordered writer, once the store has been read: `persisted` is what the membership stream
-/// holds now (as [`Loaded::entries`]); `rx` has queued what changed meanwhile. Each write is tried
-/// until the store takes it; a write the store refuses is logged and dropped (the next log write
-/// appends what is missing).
-pub async fn run_writer(call: Ctx, machine: String, persisted: Vec<Entry>, mut rx: mpsc::UnboundedReceiver<Write>) {
+/// What the store holds of the membership when the writer starts.
+pub struct Persisted {
+    mesh: Option<Founded>,
+    members: HashSet<String>,
+    /// The whole log, for the graph when it has none of it yet.
+    entries: Vec<Entry>,
+}
+
+impl Persisted {
+    pub fn of(log: &Log) -> Persisted {
+        Persisted { mesh: log.entries().first().map(Founded::of), members: log.members().keys().cloned().collect(), entries: log.entries().to_vec() }
+    }
+}
+
+/// The network the log in the store is of.
+struct Founded {
+    key: String,
+    founder: String,
+    at_ms: u64,
+}
+
+impl Founded {
+    fn of(first: &Entry) -> Founded {
+        Founded { key: first.hash(), founder: first.name.clone(), at_ms: first.ts_ms }
+    }
+}
+
+/// The ordered writer, once the store has been read: `persisted` is what it held then; `rx` has
+/// queued what changed meanwhile. Each write is tried until the store takes it; a write the store
+/// refuses is logged and dropped, entries of the log alone are kept and go with the next ones.
+pub async fn run_writer(call: Ctx, machine: String, persisted: Persisted, mut rx: mpsc::UnboundedReceiver<Write>) {
     {
-        let mut writer = Writer { call, machine, persisted, software: std::collections::HashSet::new() };
-        writer.project_if_missing().await;
-        let mut carried: Option<Write> = None;
-        loop {
-            let Some(write) = (match carried.take() {
-                Some(write) => Some(write),
-                None => rx.recv().await,
-            }) else {
-                return;
-            };
+        let Persisted { mesh, members, entries } = persisted;
+        let mut writer = Writer { call, machine, mesh, members, reset: false, pending: Vec::new(), software: HashSet::new() };
+        writer.project_if_missing(&entries).await;
+        drop(entries);
+        while let Some(write) = rx.recv().await {
             match write {
-                Write::Log(mut latest) => {
-                    // Only the latest of several queued snapshots matters.
-                    while let Ok(next) = rx.try_recv() {
-                        match next {
-                            Write::Log(newer) => latest = newer,
-                            other => {
-                                carried = Some(other);
-                                break;
-                            }
-                        }
-                    }
-                    writer.log(latest).await;
-                }
+                Write::Log { reset, entries } => writer.log(reset, entries).await,
                 Write::Software(node, software) => {
                     if writer.software.contains(&(node.clone(), software.clone())) {
                         continue;
@@ -379,10 +391,14 @@ pub async fn run_writer(call: Ctx, machine: String, persisted: Vec<Entry>, mut r
 struct Writer {
     call: Ctx,
     machine: String,
-    /// What the membership stream holds, as it replays.
-    persisted: Vec<Entry>,
+    /// The network the stream holds the log of, and its members.
+    mesh: Option<Founded>,
+    members: HashSet<String>,
+    /// Entries the store did not take yet, and whether they take the place of what it holds.
+    reset: bool,
+    pending: Vec<Entry>,
     /// Members' software already written for this mesh.
-    software: std::collections::HashSet<(String, String)>,
+    software: HashSet<(String, String)>,
 }
 
 pub fn node(label: &str, key: &str) -> Value {
@@ -390,90 +406,90 @@ pub fn node(label: &str, key: &str) -> Value {
 }
 
 impl Writer {
-    /// The log as it stands: the entries the stream lacks are appended (a different chain is a
-    /// reset, then the whole of it), and the graph follows.
-    async fn log(&mut self, latest: Vec<Entry>) {
-        let extends = latest.len() >= self.persisted.len() && latest[..self.persisted.len()] == self.persisted[..];
-        if extends && latest.len() == self.persisted.len() {
-            return;
+    /// New entries: appended to the stream (the log of another network is a reset, then the whole of
+    /// it), and the graph follows.
+    async fn log(&mut self, reset: bool, entries: Vec<Entry>) {
+        if reset {
+            self.reset = true;
+            self.pending.clear();
         }
-        let mut records = Vec::new();
-        let (old_mesh, new_from) = if extends {
-            (None, self.persisted.len())
-        } else {
-            records.push(json!({ "reset": true }));
-            (self.persisted.first().map(Entry::hash), 0)
-        };
-        records.extend(latest[new_from..].iter().map(|entry| serde_json::to_value(entry).unwrap_or(Value::Null)));
+        self.pending.extend(entries);
+        let records: Vec<Value> = self.reset.then(|| json!({ "reset": true })).into_iter().chain(self.pending.iter().map(|entry| serde_json::to_value(entry).unwrap_or(Value::Null))).collect();
         if let Err(error) = append(&self.call, MEMBERS_TOPIC, records, MEMBERS_DAYS).await {
             tracing::warn!(error = %error.message, "the membership log was not stored; it is written again with the next change");
             return;
         }
-        let old_members: Vec<String> = Log { entries: self.persisted.clone() }.members().into_keys().collect();
-        self.persisted = latest.clone();
-        if let Some(old) = old_mesh {
+        let entries = std::mem::take(&mut self.pending);
+        let before = std::mem::take(&mut self.reset).then(|| (self.mesh.take(), std::mem::take(&mut self.members)));
+        if self.mesh.is_none() {
+            self.mesh = entries.first().map(Founded::of);
+        }
+        for entry in &entries {
+            match entry.kind.as_str() {
+                "add" => drop(self.members.insert(entry.node.clone())),
+                "revoke" => drop(self.members.remove(&entry.node)),
+                _ => {}
+            }
+        }
+        if let Some((Some(left), members)) = before
+            && self.mesh.as_ref().is_none_or(|mesh| mesh.key != left.key)
+        {
             self.software.clear();
-            let mut refs = vec![node("Mesh", &old)];
-            let still: BTreeMap<String, _> = Log { entries: latest.clone() }.members();
-            refs.extend(old_members.iter().filter(|member| !still.contains_key(*member)).map(|member| node("Member", member)));
+            let mut refs = vec![node("Mesh", &left.key)];
+            refs.extend(members.iter().filter(|member| !self.members.contains(*member)).map(|member| node("Member", member)));
             self.retire(refs, "left", None).await;
         }
-        if let Err(error) = self.project(&latest, new_from).await {
+        if let Err(error) = self.project(&entries).await {
             tracing::warn!(error = %error.message, "the membership graph was not brought up to date");
         }
     }
 
-    /// The graph of the membership from entry `from` on, each change at its own time.
-    async fn project(&self, entries: &[Entry], from: usize) -> Result<(), RpcError> {
-        let Some(first) = entries.first() else { return Ok(()) };
-        let mesh = first.hash();
+    /// The graph of the membership follows these entries, each change at its own time.
+    async fn project(&self, entries: &[Entry]) -> Result<(), RpcError> {
+        let Some(mesh) = &self.mesh else { return Ok(()) };
         let now = cortex_protocol::contracts::now_ms();
-        let mesh_node = json!({ "label": "Mesh", "key": mesh, "props": { "founder": first.name, "founded_ms": first.ts_ms } });
-        let on = json!({ "from": node("Mesh", &mesh), "rel": "ON", "to": node("Machine", &self.machine) });
-        for entry in &entries[from..] {
+        let mesh_node = json!({ "label": "Mesh", "key": mesh.key, "props": { "founder": mesh.founder, "founded_ms": mesh.at_ms } });
+        let on = json!({ "from": node("Mesh", &mesh.key), "rel": "ON", "to": node("Machine", &self.machine) });
+        for entry in entries {
             let at = entry.ts_ms.min(now);
-            match entry.kind.as_str() {
-                "add" => {
-                    let member = json!({ "label": "Member", "key": entry.node, "props": { "added_ms": entry.ts_ms, "added_by": entry.by }, "temporal": { "name": entry.name } });
-                    let edge = json!({ "from": node("Member", &entry.node), "rel": "IN", "to": node("Mesh", &mesh) });
-                    self.put(vec![mesh_node.clone(), member], vec![on.clone(), edge], at).await?;
+            let member = match entry.kind.as_str() {
+                "add" => json!({ "label": "Member", "key": entry.node, "props": { "added_ms": entry.ts_ms, "added_by": entry.by }, "temporal": { "name": entry.name } }),
+                "rename" => json!({ "label": "Member", "key": entry.node, "temporal": { "name": entry.name } }),
+                "revoke" => {
+                    self.retire(vec![node("Member", &entry.node)], "revoked", Some(at)).await;
+                    continue;
                 }
-                "rename" => {
-                    let member = json!({ "label": "Member", "key": entry.node, "temporal": { "name": entry.name } });
-                    let edge = json!({ "from": node("Member", &entry.node), "rel": "IN", "to": node("Mesh", &mesh) });
-                    self.put(vec![mesh_node.clone(), member], vec![on.clone(), edge], at).await?;
-                }
-                "revoke" => self.retire(vec![node("Member", &entry.node)], "revoked", Some(at)).await,
-                _ => {}
-            }
+                _ => continue,
+            };
+            let edge = json!({ "from": node("Member", &entry.node), "rel": "IN", "to": node("Mesh", &mesh.key) });
+            self.put(vec![mesh_node.clone(), member], vec![on.clone(), edge], at).await?;
         }
         Ok(())
     }
 
     /// At start: the graph is built from the whole log when it has no node for this mesh yet
     /// (the first start with the store, or a write that failed).
-    async fn project_if_missing(&self) {
-        let Some(first) = self.persisted.first() else { return };
+    async fn project_if_missing(&self, entries: &[Entry]) {
+        let Some(mesh) = &self.mesh else { return };
         let found = call_patiently(
             &self.call,
             methods::GRAPH_QUERY,
-            json!({ "cypher": "MATCH (x:Mesh {key: $mesh})-[:ON]->(:Machine {key: $machine}) RETURN count(x)", "params": { "mesh": first.hash(), "machine": self.machine } }),
+            json!({ "cypher": "MATCH (x:Mesh {key: $mesh})-[:ON]->(:Machine {key: $machine}) RETURN count(x)", "params": { "mesh": mesh.key, "machine": self.machine } }),
         )
         .await;
         let present = found.as_ref().ok().and_then(|v| v["rows"][0][0].as_u64()).unwrap_or(0) > 0;
-        if !present && let Err(error) = self.project(&self.persisted, 0).await {
+        if !present && let Err(error) = self.project(entries).await {
             tracing::warn!(error = %error.message, "the membership graph was not built");
         }
     }
 
     /// Whether it was written (a node that is not a member of the log is not).
     async fn software(&self, member: &str, software: &str) -> Result<bool, RpcError> {
-        let Some(first) = self.persisted.first() else { return Ok(false) };
-        if !(Log { entries: self.persisted.clone() }).is_member(member) {
+        let Some(mesh) = self.mesh.as_ref().filter(|_| self.members.contains(member)) else {
             return Ok(false);
-        }
+        };
         let nodes = vec![json!({ "label": "Member", "key": member, "props": { "software": software } })];
-        let edges = vec![json!({ "from": node("Member", member), "rel": "IN", "to": node("Mesh", &first.hash()) })];
+        let edges = vec![json!({ "from": node("Member", member), "rel": "IN", "to": node("Mesh", &mesh.key) })];
         self.put(nodes, edges, cortex_protocol::contracts::now_ms()).await.map(|()| true)
     }
 

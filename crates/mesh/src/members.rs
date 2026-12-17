@@ -1,52 +1,74 @@
-//! The cortex: a signed, append-only membership log every member holds (kept in the app's store as
-//! stream `mesh.members`, `crate::store`).
-//! Each entry names what changed (a member added or renamed, its addresses, a member revoked), who signed
-//! it and the hash of the entry before it. A node is a member when a valid chain says so; a
-//! connection from a key the chain does not hold is refused. No server can add a node: only a
-//! member's key can.
+//! The cortex: the signed membership log every member holds (kept in the app's store as stream
+//! `mesh.members`, `crate::store`).
 //!
-//! A removal takes effect from a point of the chain. A `revoke` names the entry it follows
-//! (`after`: the head of the copy it was made on), and an entry said again on another copy
-//! (`Log::replay`) names the key that first said it (`origin`). What a removed key said after
-//! the point its removal follows has no effect, on any copy, and neither has anything that
-//! rests on it: whoever it admitted there is not a member, and what those said counts for
-//! nothing (`Log::in_effect`). What it said up to that point stays.
+//! Each entry names what changed (a member added or renamed, a computer brought in, a network
+//! linked, a member revoked), who signed it and the hashes of the entries it follows. A node is a
+//! member when the log says so; a connection from a key the log does not hold is refused. No
+//! server can add a node: only a member's key can.
+//!
+//! **The log is a set.** An entry follows every entry nothing followed when it was made (the
+//! *heads*: `prev`, and `also` when two members wrote at the same moment). Two copies are joined by
+//! putting the entries of both together: nothing is signed again, nothing is lost, and every
+//! member that holds the same entries reads the same membership, whatever order they came in.
+//! What a member lacks is told by its heads ([`Log::have`], [`Log::missing`]), so only that
+//! travels.
+//!
+//! **What counts** ([`Log::read`]): the entries are read parents first (by `seq`, then hash). An
+//! entry counts when its signer is a member or a computer at that point. A removal cuts what the
+//! removed key said that the removal had not seen and that does not follow it: those entries, and
+//! whatever rests on them, count for nothing. It also wins over an entry that brought the same key
+//! in without having seen the removal. Two members that remove each other at the same moment are
+//! both out. What a removed key said before its removal stays.
+//!
+//! Logs of versions before 3 are one chain (`also` empty everywhere) whose removals may name the
+//! entry they follow (`after`) and whose repeated entries name who first said them (`origin`);
+//! they are read as they are.
 
 use crate::identity::{Identity, verify};
 use cortex_protocol::contracts::mesh::Member;
 use cortex_protocol::contracts::now_ms;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Entries one entry may follow: as many members writing at the same moment.
+const MOST_PARENTS: usize = 64;
+/// New entries from which their signatures are checked on several threads.
+const MANY: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
+    /// One more than the highest `seq` among the entries this one follows (1 for the first).
     pub seq: u64,
-    /// Hex SHA-256 of the entry before this one (empty for the first).
+    /// Hex SHA-256 of the entry this one follows (empty for the first).
     pub prev: String,
-    /// `add` | `rename` | `revoke` | `addrs` | `link` (`node`: the id of a network taken in) |
-    /// `machine` (`node`: a computer's machine key, which may then sign its own apps in)
+    /// `add` | `rename` | `revoke` | `addrs` (versions before 3) | `link` (`node`: the id of a
+    /// network taken in) | `machine` (`node`: a computer's machine key, which may then sign its
+    /// own apps in)
     pub kind: String,
     pub node: String,
     #[serde(default)]
     pub name: String,
+    /// Where the member was reached when it was added (versions before 3; now its contact says it,
+    /// [`crate::news`]).
     #[serde(default)]
     pub addrs: Vec<String>,
     /// The signing member (hex).
     pub by: String,
     pub ts_ms: u64,
-    /// On a `revoke`: the hex hash of the entry of this chain the removal follows. What `node`
-    /// said after that entry has no effect. A removal made on a chain's head names the head;
-    /// one said again on another copy names the last entry the two copies share, or the head
-    /// when that copy holds nothing of `node`'s the removal had not seen. Left out of the bytes
-    /// when empty: a removal written before this field follows the entry before it (`prev`).
+    /// On a `revoke` of a version before 3: the hash of the entry the removal follows, when that is
+    /// not `prev`. Left out of the bytes when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub after: String,
-    /// The key that first said this (hex), when `by` says it again on another copy
-    /// (`Log::replay`). Left out of the bytes when empty.
+    /// The key that first said this, when `by` said it again on another copy (versions before 3).
+    /// Left out of the bytes when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin: String,
+    /// The hashes of the other entries this one follows, sorted. Left out of the bytes when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
     /// Hex Ed25519 signature by `by` over the entry without this field.
     #[serde(default)]
     pub sig: String,
@@ -68,510 +90,510 @@ impl Entry {
     pub fn author(&self) -> &str {
         if self.origin.is_empty() { &self.by } else { &self.origin }
     }
+
+    fn signed(&self) -> bool {
+        hex::decode(&self.sig).is_ok_and(|sig| verify(&self.by, &self.signed_bytes(), &sig))
+    }
+}
+
+/// The membership as the entries that count leave it.
+#[derive(Default, Clone)]
+struct View {
+    members: Arc<BTreeMap<String, Member>>,
+    /// Machine key -> the computer's name.
+    machines: BTreeMap<String, String>,
+    /// Who brought computers in -> their machine keys.
+    brought: HashMap<String, Vec<String>>,
+    /// Every machine key that was ever in.
+    machine_keys: HashSet<String>,
+    /// The nodes a member took out (not the ones that left).
+    taken_out: HashSet<String>,
+    /// The networks linked in.
+    linked: HashSet<String>,
+}
+
+impl View {
+    fn holds(&self, key: &str) -> bool {
+        self.members.contains_key(key) || self.machines.contains_key(key)
+    }
+
+    fn apply(&mut self, entry: &Entry) {
+        match entry.kind.as_str() {
+            "add" => {
+                let member = Member { node: entry.node.clone(), name: entry.name.clone(), added_ms: entry.ts_ms, by: entry.by.clone(), addrs: entry.addrs.clone(), local: false };
+                Arc::make_mut(&mut self.members).insert(entry.node.clone(), member);
+                self.taken_out.remove(&entry.node);
+            }
+            "machine" => {
+                self.machines.insert(entry.node.clone(), entry.name.clone());
+                self.machine_keys.insert(entry.node.clone());
+                self.brought.entry(entry.by.clone()).or_default().push(entry.node.clone());
+                self.taken_out.remove(&entry.node);
+            }
+            "rename" => {
+                if let Some(member) = Arc::make_mut(&mut self.members).get_mut(&entry.node) {
+                    member.name = entry.name.clone();
+                }
+            }
+            "addrs" => {
+                if let Some(member) = Arc::make_mut(&mut self.members).get_mut(&entry.node) {
+                    member.addrs = entry.addrs.clone();
+                }
+            }
+            "revoke" => {
+                Arc::make_mut(&mut self.members).remove(&entry.node);
+                self.machines.remove(&entry.node);
+                if entry.by != entry.node && !self.machine_keys.contains(&entry.by) {
+                    self.taken_out.insert(entry.node.clone());
+                } else {
+                    self.taken_out.remove(&entry.node);
+                }
+            }
+            "link" => {
+                self.linked.insert(entry.node.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What [`Log::take`] did with a member's entries.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Taken {
+    /// The entries that are new here, parents first.
+    pub new: Vec<Entry>,
+    /// Some follow an entry this copy does not hold: the copies must be compared.
+    pub lacking: bool,
+}
+
+/// How much of the log somebody else has: the store, the members connected here.
+#[derive(Default)]
+struct Mark {
+    upto: usize,
+    /// What they have is another log, which this one took the place of.
+    replaced: bool,
+}
+
+impl Mark {
+    /// What they lack, and whether it takes the place of what they have. Called again it is `None`
+    /// until the log changes.
+    fn since(&mut self, entries: &[Entry]) -> Option<(bool, Vec<Entry>)> {
+        if !self.replaced && self.upto == entries.len() {
+            return None;
+        }
+        let from = if self.replaced { 0 } else { self.upto };
+        let replaced = std::mem::replace(&mut self.replaced, false);
+        self.upto = entries.len();
+        Some((replaced, entries[from..].to_vec()))
+    }
 }
 
 #[derive(Default)]
 pub struct Log {
-    pub entries: Vec<Entry>,
+    /// Every entry, each after the ones it follows.
+    entries: Vec<Entry>,
+    /// Their hashes, and where each is.
+    hashes: Vec<String>,
+    at: HashMap<String, usize>,
+    /// The entries each one follows.
+    parents: Vec<Vec<usize>>,
+    /// The entries nothing follows yet.
+    heads: BTreeSet<usize>,
+    /// Who first said which entries, and which entries brought a key in.
+    said: HashMap<String, Vec<usize>>,
+    brought_in: HashMap<String, Vec<usize>>,
+    view: View,
+    /// What each removal cuts, with how many entries were looked at to say so.
+    cuts: HashMap<usize, (usize, Vec<usize>)>,
+    /// What the store holds, and what the connected members were told.
+    saved: Mark,
+    told: Mark,
 }
 
 impl Log {
     /// A log an earlier version kept as a file (one entry per line), read once to move it into the
     /// store.
-    pub fn load(path: &Path) -> Log {
+    pub fn load(path: &Path) -> Vec<Entry> {
+        std::fs::read_to_string(path).map(|text| text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()).unwrap_or_default()
+    }
+
+    /// The log these entries are; what does not stand in it is left out.
+    pub fn of(entries: Vec<Entry>) -> Log {
+        let held = entries.len();
         let mut log = Log::default();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                if let Ok(entry) = serde_json::from_str::<Entry>(line) {
-                    log.entries.push(entry);
-                }
-            }
+        if let Err(error) = log.take(entries) {
+            tracing::warn!(%error, "the membership log could not be read");
         }
-        if let Err(error) = log.validate() {
-            tracing::warn!(%error, "the membership log is not valid; starting from the valid prefix");
+        if log.entries.len() < held {
+            tracing::warn!(held, read = log.entries.len(), "some entries of the membership log do not stand and are left out");
         }
+        log.replacing()
+    }
+
+    /// The log as the store holds it: nothing of it is unsaved unless some of it did not stand.
+    pub fn stored(entries: Vec<Entry>) -> Log {
+        let held = entries.len();
+        let mut log = Log::of(entries);
+        if log.entries.len() == held {
+            log.saved = Mark { upto: held, replaced: false };
+        }
+        // Whoever connects compares its copy with this one.
+        log.told = Mark { upto: log.entries.len(), replaced: false };
         log
     }
 
-    /// The members as the chain stands: a map from node id to the member.
-    pub fn members(&self) -> BTreeMap<String, Member> {
-        let mut members: BTreeMap<String, Member> = BTreeMap::new();
-        for entry in self.effective() {
-            match entry.kind.as_str() {
-                "add" => {
-                    members.insert(
-                        entry.node.clone(),
-                        Member { node: entry.node.clone(), name: entry.name.clone(), added_ms: entry.ts_ms, by: entry.by.clone(), addrs: entry.addrs.clone(), local: false },
-                    );
-                }
-                "rename" => {
-                    if let Some(member) = members.get_mut(&entry.node) {
-                        member.name = entry.name.clone();
-                    }
-                }
-                "addrs" => {
-                    if let Some(member) = members.get_mut(&entry.node) {
-                        member.addrs = entry.addrs.clone();
-                    }
-                }
-                "revoke" => {
-                    members.remove(&entry.node);
-                }
-                _ => {}
-            }
-        }
-        members
+    /// What the store lacks, and whether it must drop what it holds first. Called again it is
+    /// `None` until the log changes.
+    pub fn unsaved(&mut self) -> Option<(bool, Vec<Entry>)> {
+        self.saved.since(&self.entries)
+    }
+
+    /// What the connected members were not told yet, and whether this log took another's place.
+    /// Called again it is `None` until the log changes.
+    pub fn untold(&mut self) -> Option<(bool, Vec<Entry>)> {
+        self.told.since(&self.entries)
+    }
+
+    /// This log takes the place of the one held until now, here and for everyone that has it.
+    fn replacing(mut self) -> Log {
+        self.saved = Mark { upto: 0, replaced: true };
+        self.told = Mark { upto: 0, replaced: true };
+        self
+    }
+
+    /// An empty log in the place of this one (the node left its network).
+    pub fn forgotten() -> Log {
+        Log::default().replacing()
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The members as the log stands: node id -> member.
+    pub fn members(&self) -> &Arc<BTreeMap<String, Member>> {
+        &self.view.members
     }
 
     pub fn is_member(&self, node: &str) -> bool {
-        self.members().contains_key(node)
+        self.view.members.contains_key(node)
     }
 
-    pub fn member(&self, node: &str) -> Option<Member> {
-        self.members().remove(node)
+    pub fn member(&self, node: &str) -> Option<&Member> {
+        self.view.members.get(node)
     }
 
-    /// Which entries are in effect, one flag per entry. An entry is in effect when its signer,
-    /// and the key that first said it (`Entry::author`), are members or computers of the chain
-    /// as the entries in effect before it leave it, and no removal in effect later in the chain
-    /// takes its author out without following it: a `revoke` of a key cuts every entry that key
-    /// first said after the entry the removal follows (`Entry::after`) and before the removal.
-    /// The first entry is always in effect. The removals are taken from the end of the chain to
-    /// its start, and an entry once cut stays cut.
-    pub fn in_effect(&self) -> Vec<bool> {
-        let mut cut = vec![false; self.entries.len()];
-        loop {
-            let effect = self.pass(&cut);
-            let mut more = false;
-            for index in (1..self.entries.len()).rev() {
-                let entry = &self.entries[index];
-                if !effect[index] || entry.kind != "revoke" {
-                    continue;
+    /// The computers in this log: machine key -> the computer's name. Every app on a computer
+    /// keeps its machine key (`crate::machine`); a machine key signs its own apps in.
+    pub fn machines(&self) -> &BTreeMap<String, String> {
+        &self.view.machines
+    }
+
+    /// Whether a member took `node` out (it comes back only by an invitation). A node that left
+    /// was revoked by itself or by its computer's machine key, and is not removed.
+    pub fn removed(&self, node: &str) -> bool {
+        self.view.taken_out.contains(node)
+    }
+
+    /// Whether this log took in the network `id` (a `link` entry naming it).
+    pub fn linked(&self, id: &str) -> bool {
+        self.view.linked.contains(id)
+    }
+
+    /// The network this log is: the hash of its first entry (`Mesh::network` shows its first ten
+    /// characters).
+    pub fn id(&self) -> Option<&str> {
+        self.hashes.first().map(String::as_str)
+    }
+
+    /// The first member (the founder) made this node's own cortex.
+    pub fn founded(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub fn holds_entry(&self, hash: &str) -> bool {
+        self.at.contains_key(hash)
+    }
+
+    // --- comparing two copies --------------------------------------------------------------------
+
+    /// The entries nothing follows yet, sorted: two copies with the same heads are the same.
+    pub fn heads(&self) -> Vec<String> {
+        let mut heads: Vec<String> = self.heads.iter().map(|at| self.hashes[*at].clone()).collect();
+        heads.sort();
+        heads
+    }
+
+    /// What this copy holds, said shortly: its heads, and entries farther and farther back, so a
+    /// copy that lacks the heads still finds where the two parted.
+    pub fn have(&self) -> Vec<String> {
+        let mut have = self.heads();
+        let mut back = 1;
+        while back < self.hashes.len() {
+            have.push(self.hashes[self.hashes.len() - 1 - back].clone());
+            back *= 2;
+        }
+        if let Some(first) = self.hashes.first() {
+            have.push(first.clone());
+        }
+        have
+    }
+
+    /// The entries a copy that said `have` lacks, parents first.
+    pub fn missing(&self, have: &[String]) -> Vec<Entry> {
+        let held = self.before(have.iter().filter_map(|hash| self.at.get(hash).copied()).collect(), 0);
+        self.entries.iter().enumerate().filter(|(at, _)| !held.contains(at)).map(|(_, entry)| entry.clone()).collect()
+    }
+
+    /// `from` and every entry they follow, however far back, down to `seq`.
+    fn before(&self, mut from: Vec<usize>, seq: u64) -> HashSet<usize> {
+        let mut seen = HashSet::new();
+        while let Some(at) = from.pop() {
+            if self.entries[at].seq >= seq && seen.insert(at) {
+                from.extend(&self.parents[at]);
+            }
+        }
+        seen
+    }
+
+    /// Whether the entry `late` follows `early`, however far back.
+    fn follows(&self, late: usize, early: usize) -> bool {
+        late != early && self.entries[late].seq > self.entries[early].seq && self.before(vec![late], self.entries[early].seq).contains(&early)
+    }
+
+    // --- taking and making entries ---------------------------------------------------------------
+
+    /// Take a member's entries. One is taken when its signature stands, it follows entries held
+    /// here and a key this log ever brought in signed it; whether it counts is read from the whole
+    /// ([`Log::read`]). An error: the entries are another network's.
+    pub fn take(&mut self, entries: Vec<Entry>) -> Result<Taken, String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let fresh: Vec<(String, Entry)> = entries.into_iter().map(|entry| (entry.hash(), entry)).filter(|(hash, _)| !self.at.contains_key(hash) && seen.insert(hash.clone())).collect();
+        if fresh.is_empty() {
+            return Ok(Taken::default());
+        }
+        if let (Some(_), Some((_, root))) = (self.entries.first(), fresh.iter().find(|(_, entry)| entry.prev.is_empty())) {
+            return Err(format!("the entries belong to another network, which {} began", root.name));
+        }
+        let signed = signatures(&fresh);
+        let mut taken = Taken::default();
+        let mut on_top = true;
+        for ((hash, entry), signed) in fresh.into_iter().zip(signed) {
+            if !signed {
+                tracing::warn!(by = %entry.by, seq = entry.seq, "a membership entry whose signature does not verify was left out");
+                continue;
+            }
+            match self.place(&entry) {
+                Ok(parents) => {
+                    taken.new.push(entry.clone());
+                    on_top &= self.put(hash, entry, parents);
                 }
-                let from = self.followed(index) + 1;
-                for (flag, earlier) in cut[from..index].iter_mut().zip(&self.entries[from..index]) {
-                    if !*flag && earlier.author() == entry.node {
-                        *flag = true;
-                        more = true;
-                    }
+                Err(lacks) => taken.lacking |= lacks,
+            }
+        }
+        if !on_top {
+            self.read();
+        }
+        Ok(taken)
+    }
+
+    /// The entries `entry` follows here; an error: it has no place here, `true` when it follows
+    /// one this copy does not hold.
+    fn place(&self, entry: &Entry) -> Result<Vec<usize>, bool> {
+        if self.entries.is_empty() {
+            let first = entry.prev.is_empty() && entry.also.is_empty() && entry.seq == 1 && entry.kind == "add" && entry.by == entry.node;
+            return if first { Ok(Vec::new()) } else { Err(!entry.prev.is_empty()) };
+        }
+        if entry.also.len() >= MOST_PARENTS || !entry.also.is_sorted() {
+            return Err(false);
+        }
+        let parents: Vec<usize> = std::iter::once(&entry.prev).chain(&entry.also).map(|hash| self.at.get(hash).copied()).collect::<Option<_>>().ok_or(true)?;
+        let seq = parents.iter().map(|at| self.entries[*at].seq).max().unwrap_or(0) + 1;
+        let known = |key: &str| self.brought_in.contains_key(key);
+        let stands = entry.seq == seq && known(&entry.by) && (entry.origin.is_empty() || known(&entry.origin)) && (entry.after.is_empty() || self.at.contains_key(&entry.after));
+        if stands { Ok(parents) } else { Err(false) }
+    }
+
+    /// Put one entry in; true when it follows everything held before it, and the view was brought
+    /// up to date with it alone.
+    fn put(&mut self, hash: String, entry: Entry, parents: Vec<usize>) -> bool {
+        let at = self.entries.len();
+        let on_top = self.heads.len() == parents.len() && parents.iter().all(|parent| self.heads.contains(parent)) && (entry.after.is_empty() || entry.after == entry.prev);
+        for parent in &parents {
+            self.heads.remove(parent);
+        }
+        self.heads.insert(at);
+        if on_top && (at == 0 || (self.view.holds(&entry.by) && (entry.origin.is_empty() || self.view.holds(&entry.origin)))) {
+            self.view.apply(&entry);
+        }
+        self.said.entry(entry.author().to_owned()).or_default().push(at);
+        if matches!(entry.kind.as_str(), "add" | "machine") {
+            self.brought_in.entry(entry.node.clone()).or_default().push(at);
+        }
+        self.at.insert(hash.clone(), at);
+        self.hashes.push(hash);
+        self.parents.push(parents);
+        self.entries.push(entry);
+        on_top
+    }
+
+    /// Add an entry signed by `me`, following everything this copy holds.
+    pub fn append(&mut self, me: &Identity, kind: &str, node: &str, name: &str) -> Entry {
+        let mut heads: Vec<usize> = self.heads.iter().copied().collect();
+        heads.sort_by(|a, b| self.entries[*b].seq.cmp(&self.entries[*a].seq).then_with(|| self.hashes[*a].cmp(&self.hashes[*b])));
+        heads.truncate(MOST_PARENTS);
+        let mut also: Vec<String> = heads.iter().skip(1).map(|at| self.hashes[*at].clone()).collect();
+        also.sort();
+        let mut entry = Entry {
+            seq: heads.first().map_or(0, |at| self.entries[*at].seq) + 1,
+            prev: heads.first().map(|at| self.hashes[*at].clone()).unwrap_or_default(),
+            kind: kind.to_owned(),
+            node: node.to_owned(),
+            name: name.to_owned(),
+            addrs: Vec::new(),
+            by: me.hex(),
+            ts_ms: now_ms(),
+            after: String::new(),
+            origin: String::new(),
+            also,
+            sig: String::new(),
+        };
+        entry.sig = hex::encode(me.sign(&entry.signed_bytes()));
+        if !self.put(entry.hash(), entry.clone(), heads) {
+            self.read();
+        }
+        entry
+    }
+
+    // --- what counts -----------------------------------------------------------------------------
+
+    /// Read the membership from every entry (see the module). The removals are taken from the last
+    /// to the first; an entry once cut stays cut.
+    fn read(&mut self) {
+        let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        order.sort_by(|a, b| self.entries[*a].seq.cmp(&self.entries[*b].seq).then_with(|| self.hashes[*a].cmp(&self.hashes[*b])));
+        let mut cut = vec![false; self.entries.len()];
+        let counts = loop {
+            let counts = self.pass(&order, &cut);
+            let mut more = false;
+            for at in order.iter().rev().copied().filter(|at| counts[*at] && self.entries[*at].kind == "revoke").collect::<Vec<_>>() {
+                for gone in self.cut_by(at) {
+                    more |= !std::mem::replace(&mut cut[gone], true);
                 }
                 if more {
                     break;
                 }
             }
             if !more {
-                return effect;
+                break counts;
             }
+        };
+        let mut view = View::default();
+        for at in order.into_iter().filter(|at| counts[*at]) {
+            view.apply(&self.entries[at]);
         }
+        self.view = view;
     }
 
-    /// One reading of the chain from its start with the entries in `cut` left out.
-    fn pass(&self, cut: &[bool]) -> Vec<bool> {
-        let mut signers: BTreeSet<&str> = BTreeSet::new();
-        let mut effect = Vec::with_capacity(self.entries.len());
-        for (index, entry) in self.entries.iter().enumerate() {
-            let held = index == 0 || (!cut[index] && signers.contains(entry.by.as_str()) && (entry.origin.is_empty() || signers.contains(entry.origin.as_str())));
-            if held {
-                match entry.kind.as_str() {
-                    "add" | "machine" => {
-                        signers.insert(entry.node.as_str());
-                    }
-                    "revoke" => {
-                        signers.remove(entry.node.as_str());
-                    }
-                    _ => {}
-                }
-            }
-            effect.push(held);
-        }
-        effect
-    }
-
-    /// The entries in effect, in order (`Log::in_effect`).
-    fn effective(&self) -> Vec<&Entry> {
-        let effect = self.in_effect();
-        self.entries.iter().zip(effect).filter(|(_, held)| *held).map(|(entry, _)| entry).collect()
-    }
-
-    /// The index of the entry the removal at `index` follows: the one `after` names (an entry's
-    /// hash is the `prev` of the entry after it), or the entry before the removal when `after`
-    /// is empty (a removal written before the field) or names the removal's own `prev`.
-    fn followed(&self, index: usize) -> usize {
-        let entry = &self.entries[index];
-        let before = index.saturating_sub(1);
-        if entry.after.is_empty() || entry.after == entry.prev {
-            return before;
-        }
-        (0..before).rev().find(|at| self.entries[at + 1].prev == entry.after).unwrap_or(before)
-    }
-
-    /// Whether `key` may sign on this chain as it stands: a member or a computer in effect.
-    fn holds(&self, key: &str) -> bool {
-        self.is_member(key) || self.machines().contains_key(key)
-    }
-
-    /// Check the chain: hashes link, every entry is signed by a member of the chain so far (the
-    /// first by itself), a removal's `after` names an entry before it, and once the chain holds
-    /// an entry with `after` or `origin` no later removal is without `after`; truncate to the
-    /// valid prefix. Which of the valid entries are in effect is `Log::in_effect`. A signer is a
-    /// member of the chain so far when every entry before counts, or when only those in effect
-    /// do (a key whose removal lost its effect signs on). The prefix is checked again after a
-    /// cut, since what is in effect is read from the whole chain.
-    pub fn validate(&mut self) -> Result<(), String> {
-        let mut first = None;
-        while let Err(problem) = self.check() {
-            first.get_or_insert(problem);
-        }
-        first.map_or(Ok(()), Err)
-    }
-
-    /// One reading for `Log::validate`: an error when it cut the chain.
-    fn check(&mut self) -> Result<(), String> {
-        let effect = self.in_effect();
-        let mut held: BTreeSet<&str> = BTreeSet::new();
-        let mut members: BTreeMap<String, ()> = BTreeMap::new();
-        let mut prev = String::new();
-        let mut hashes: BTreeSet<String> = BTreeSet::new();
-        let mut pointed = false;
-        let mut valid = 0;
-        let mut problem = None;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if entry.prev != prev || entry.seq != index as u64 + 1 {
-                problem = Some(format!("entry {} does not follow the one before it", entry.seq));
-                break;
-            }
-            let signer_ok = if index == 0 { entry.kind == "add" && entry.by == entry.node } else { members.contains_key(&entry.by) || held.contains(entry.by.as_str()) };
-            if !signer_ok {
-                problem = Some(format!("entry {} is signed by {}, not a member", entry.seq, entry.by));
-                break;
-            }
-            let Ok(sig) = hex::decode(&entry.sig) else {
-                problem = Some(format!("entry {} has no readable signature", entry.seq));
-                break;
+    /// One reading from the first entry with the ones in `cut` left out: which count.
+    fn pass(&self, order: &[usize], cut: &[bool]) -> Vec<bool> {
+        let mut signers: HashSet<&str> = HashSet::new();
+        // Who was taken out, by which entry: the other side of two removals made at once.
+        let mut out: HashMap<&str, usize> = HashMap::new();
+        let mut counts = vec![false; self.entries.len()];
+        for (nth, at) in order.iter().copied().enumerate() {
+            let entry = &self.entries[at];
+            let may = |key: &str| {
+                signers.contains(key) || (entry.kind == "revoke" && out.get(key).is_some_and(|by| self.entries[*by].author() == entry.node && !self.follows(at, *by)))
             };
-            if !verify(&entry.by, &entry.signed_bytes(), &sig) {
-                problem = Some(format!("entry {}'s signature does not verify", entry.seq));
-                break;
+            if nth > 0 && (cut[at] || !may(&entry.by) || !(entry.origin.is_empty() || may(&entry.origin))) {
+                continue;
             }
-            if entry.kind == "revoke" && (if entry.after.is_empty() { pointed } else { !hashes.contains(&entry.after) }) {
-                problem = Some(format!("entry {} is a removal that follows no entry of this chain", entry.seq));
-                break;
-            }
-            pointed |= !entry.after.is_empty() || !entry.origin.is_empty();
+            counts[at] = true;
             match entry.kind.as_str() {
                 "add" | "machine" => {
-                    members.insert(entry.node.clone(), ());
+                    signers.insert(&entry.node);
+                    out.remove(entry.node.as_str());
                 }
                 "revoke" => {
-                    members.remove(&entry.node);
+                    signers.remove(entry.node.as_str());
+                    out.insert(&entry.node, at);
                 }
                 _ => {}
             }
-            if effect[index] {
-                match entry.kind.as_str() {
-                    "add" | "machine" => {
-                        held.insert(entry.node.as_str());
-                    }
-                    "revoke" => {
-                        held.remove(entry.node.as_str());
-                    }
-                    _ => {}
-                }
-            }
-            prev = entry.hash();
-            hashes.insert(prev.clone());
-            valid = index + 1;
         }
-        self.entries.truncate(valid);
-        match problem {
-            Some(problem) => Err(problem),
-            None => Ok(()),
+        counts
+    }
+
+    /// What the removal `at` cuts: what the removed key said that the removal had not seen and
+    /// that does not follow it (except its removal of this removal's signer, made at the same
+    /// moment), and what brought the key in at the same moment.
+    fn cut_by(&mut self, at: usize) -> Vec<usize> {
+        let node = self.entries[at].node.as_str();
+        let (none, empty) = (Vec::new(), Vec::new());
+        let said = self.said.get(node).unwrap_or(&none);
+        let brought = self.brought_in.get(node).unwrap_or(&empty);
+        let looked = said.len() + brought.len();
+        if let Some((seen, cut)) = self.cuts.get(&at)
+            && *seen == looked
+        {
+            return cut.clone();
         }
+        let removal = &self.entries[at];
+        let oldest = said.iter().chain(brought).map(|entry| self.entries[*entry].seq).min().unwrap_or(0);
+        let seen = self.before(self.parents[at].clone(), oldest);
+        // A removal of an earlier version may follow an entry farther back than its parents.
+        let earlier = (!removal.after.is_empty() && removal.after != removal.prev).then(|| self.at.get(&removal.after)).flatten().map(|point| self.before(vec![*point], oldest));
+        let followed = earlier.as_ref().unwrap_or(&seen);
+        let open = |entry: usize| entry != at && entry != 0 && !self.follows(entry, at);
+        let mut cut: Vec<usize> = said
+            .iter()
+            .copied()
+            .filter(|entry| !followed.contains(entry) && open(*entry))
+            .filter(|entry| !(self.entries[*entry].kind == "revoke" && self.entries[*entry].node == removal.author() && !seen.contains(entry)))
+            .collect();
+        cut.extend(brought.iter().copied().filter(|entry| !seen.contains(entry) && open(*entry)));
+        self.cuts.insert(at, (looked, cut.clone()));
+        cut
     }
 
-    /// Append an entry signed by this node. A `revoke` follows the head it is appended to.
-    pub fn append(&mut self, me: &Identity, kind: &str, node: &str, name: &str, addrs: Vec<String>) -> Entry {
-        self.say(me, kind, node, name, addrs, "", None)
-    }
-
-    /// Append an entry signed by `me` that `origin` first said on another copy (empty: `me`
-    /// says it first). A `revoke` follows `after`, or the head it is appended to.
-    #[allow(clippy::too_many_arguments)]
-    fn say(&mut self, me: &Identity, kind: &str, node: &str, name: &str, addrs: Vec<String>, origin: &str, after: Option<String>) -> Entry {
-        let prev = self.entries.last().map(Entry::hash).unwrap_or_default();
-        let after = if kind == "revoke" { after.unwrap_or_else(|| prev.clone()) } else { String::new() };
-        let mut entry = Entry {
-            seq: self.entries.len() as u64 + 1,
-            prev,
-            kind: kind.to_owned(),
-            node: node.to_owned(),
-            name: name.to_owned(),
-            addrs,
-            by: me.hex(),
-            ts_ms: now_ms(),
-            after,
-            origin: origin.to_owned(),
-            sig: String::new(),
-        };
-        entry.sig = hex::encode(me.sign(&entry.signed_bytes()));
-        self.entries.push(entry.clone());
-        entry
-    }
-
-    /// Take a member's copy of the log. The same chain: the longer copy is kept. Two copies that
-    /// went apart after a common start (two members wrote at the same moment): the copy whose first
-    /// differing entry hashes lower is kept, on every member alike, and what the other copy says
-    /// that it does not is said again on top of it, signed by `me` (`Log::replay`), so no member,
-    /// computer, removal or link is lost and every member ends on one chain. While `me` is not a
-    /// member of the kept copy, this copy stays as it is: a member of both says it again and
-    /// pushes it. A copy with another first entry is another network and is refused. What a key
-    /// removed on either copy said without its removal following it is not carried and has no
-    /// effect where it stands (`Log::replay`, `Log::in_effect`).
-    pub fn merge(&mut self, me: &Identity, theirs: Vec<Entry>) -> Result<bool, String> {
-        let mut candidate = Log { entries: theirs };
-        candidate.validate()?;
-        let shared = self.entries.iter().zip(&candidate.entries).take_while(|(ours, theirs)| ours == theirs).count();
-        if shared == 0 && !self.entries.is_empty() && !candidate.entries.is_empty() {
-            return Err("the other node belongs to a different cortex".to_owned());
-        }
-        if shared == self.entries.len() {
-            // Ours is theirs, or the beginning of it.
-            if candidate.entries.len() > self.entries.len() {
-                self.entries = candidate.entries;
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        if shared == candidate.entries.len() {
-            // Theirs is the beginning of ours.
-            return Ok(false);
-        }
-        let node = me.hex();
-        if candidate.entries[shared].hash() < self.entries[shared].hash() {
-            if !candidate.is_member(&node) {
-                return Ok(false);
-            }
-            let lost = Log { entries: std::mem::take(&mut self.entries) };
-            candidate.replay(me, &lost, shared);
-            self.entries = candidate.entries;
-            return Ok(true);
-        }
-        if !self.is_member(&node) {
-            return Ok(false);
-        }
-        let before = self.entries.len();
-        self.replay(me, &candidate, shared);
-        Ok(self.entries.len() > before)
-    }
-
-    /// Say again on top of this chain what `other` says after its first `from` entries and this
-    /// chain does not: computers, members, removals, names, addresses and links, each signed by
-    /// `me` and naming the key that first said it (`Entry::origin`). What this chain already says
-    /// is skipped, and a member this chain removed stays out, so replaying the same copy twice
-    /// adds nothing the second time. A removal said again is signed by `me`, so it counts as
-    /// removed even where the lost entry was a leave.
-    ///
-    /// Only what is in effect on `other` is said again, and only while the key that first said
-    /// it may sign on this chain: what a key this chain removed (or never held) said on `other`
-    /// is not carried, nor is anything said by those it admitted there. A removal said again
-    /// follows what its first form followed (`Log::point`), so what the removed key said on this
-    /// chain that the removal never saw loses its effect; it is said again even where the key is
-    /// already out, when this chain holds such an entry. Two removals that take out each other's
-    /// signer, neither following the other, both stand (`Log::took_out`). A removal said again
-    /// can bring back a key an earlier entry of `other` removed (it cuts that key's removal
-    /// here), so `other` is read again until a reading adds nothing. Nothing is said once `me`
-    /// is no member of this chain.
-    pub fn replay(&mut self, me: &Identity, other: &Log, from: usize) {
-        let own = self.entries.len();
-        for _ in 0..=other.entries.len() {
-            let before = self.entries.len();
-            self.replay_once(me, other, from, own);
-            if self.entries.len() == before {
-                break;
-            }
-        }
-    }
-
-    /// One reading of `other` for `Log::replay`; this chain's own entries end at `own`.
-    fn replay_once(&mut self, me: &Identity, other: &Log, from: usize, own: usize) {
-        let (their_members, their_machines) = (other.members(), other.machines());
-        let in_effect = other.in_effect();
-        let mine = me.hex();
-        for (index, entry) in other.entries.iter().enumerate().skip(from) {
-            if !self.is_member(&mine) {
-                return;
-            }
-            if !in_effect[index] {
-                continue;
-            }
-            let node = entry.node.as_str();
-            let author = entry.author();
-            let gone_there = !their_members.contains_key(node) && !their_machines.contains_key(node);
-            if !self.holds(author) {
-                if entry.kind == "revoke" && gone_there && node != mine && self.took_out(author, node, from) {
-                    // This chain's removal of `author` was signed by `node`, and `author` removed
-                    // `node` on the other copy: `node` goes with everything it said here since
-                    // the copies parted (which brings `author` back), then `author` goes.
-                    let after = self.point(other, index, from, own);
-                    if self.holds(node) || self.said_after(node, after.as_deref()) {
-                        self.say(me, "revoke", node, &entry.name, Vec::new(), "", after);
-                    }
-                    if self.holds(author) {
-                        let named = self.members().get(author).map(|member| member.name.clone()).or_else(|| self.machines().get(author).cloned()).unwrap_or_default();
-                        self.say(me, "revoke", author, &named, Vec::new(), "", None);
-                    }
-                }
-                continue;
-            }
-            let origin = if author == mine { "" } else { author };
-            match entry.kind.as_str() {
-                "machine"
-                    if their_machines.contains_key(node) && !self.machines().contains_key(node) && !self.removed(node) => {
-                        self.say(me, "machine", node, &entry.name, Vec::new(), origin, None);
-                    }
-                "add" => {
-                    if let Some(member) = their_members.get(node)
-                        && !self.is_member(node)
-                        && !self.removed(node)
-                    {
-                        self.say(me, "add", node, &member.name, member.addrs.clone(), origin, None);
-                    }
-                }
-                "revoke"
-                    // Said here already (this copy was read before): nothing more.
-                    if gone_there && !self.took_out(node, author, from) => {
-                        let after = self.point(other, index, from, own);
-                        if self.holds(node) || self.said_after(node, after.as_deref()) {
-                            self.say(me, "revoke", node, &entry.name, Vec::new(), origin, after);
-                        }
-                    }
-                "rename" => {
-                    if let (Some(theirs), Some(ours)) = (their_members.get(node), self.members().get(node))
-                        && theirs.name != ours.name
-                    {
-                        self.say(me, "rename", node, &theirs.name, Vec::new(), origin, None);
-                    }
-                }
-                "addrs" => {
-                    if let (Some(theirs), Some(ours)) = (their_members.get(node), self.members().get(node))
-                        && theirs.addrs != ours.addrs
-                    {
-                        self.say(me, "addrs", node, "", theirs.addrs.clone(), origin, None);
-                    }
-                }
-                "link"
-                    if !self.linked(node) => {
-                        self.say(me, "link", node, "", Vec::new(), origin, None);
-                    }
-                _ => {}
-            }
-        }
-    }
-
-    /// What the removal at `index` of `other`, said again on this chain, follows here. `from`
-    /// entries are shared and this chain's own entries end at `own`. The entry the removal
-    /// follows on `other` when both copies hold it; else the last shared entry when this chain's
-    /// own part holds anything the removed key first said (the removal never saw it); else
-    /// `None`: the head at the moment it is said again, since all of the key's that came before
-    /// it here was carried from `other`, where the removal followed it.
-    fn point(&self, other: &Log, index: usize, from: usize, own: usize) -> Option<String> {
-        let node = other.entries[index].node.as_str();
-        let followed = other.followed(index);
-        let at = if followed < from {
-            followed
-        } else if self.entries[from.min(own)..own].iter().any(|entry| entry.author() == node) {
-            from.checked_sub(1)?
-        } else {
-            return None;
-        };
-        self.entries.get(at).map(Entry::hash)
-    }
-
-    /// Whether this chain holds an entry in effect that `node` first said after the entry with
-    /// the hash `after` (`None`: the head, so nothing).
-    fn said_after(&self, node: &str, after: Option<&str>) -> bool {
-        let Some(after) = after else { return false };
-        let Some(at) = self.entries.iter().position(|entry| entry.hash() == after) else { return false };
-        let effect = self.in_effect();
-        self.entries.iter().enumerate().skip(at + 1).any(|(index, entry)| effect[index] && entry.author() == node)
-    }
-
-    /// Whether, after its first `from` entries, this chain holds a removal of `gone` in effect
-    /// that `by` first said. With a removal of `by` first said by `gone` on the other copy, the
-    /// two removals take out each other's signer and neither follows the other; with the same
-    /// removal on the other copy, it was said here already.
-    fn took_out(&self, gone: &str, by: &str, from: usize) -> bool {
-        let effect = self.in_effect();
-        self.entries.iter().enumerate().skip(from).any(|(index, entry)| effect[index] && entry.kind == "revoke" && entry.node == gone && entry.author() == by)
-    }
-
-    /// The network this chain is: the hash of its first entry (`Mesh::network` shows its first ten
-    /// characters).
-    pub fn id(&self) -> Option<String> {
-        self.entries.first().map(Entry::hash)
-    }
-
-    /// Whether this chain took in the network `id` (a `link` entry naming it).
-    pub fn linked(&self, id: &str) -> bool {
-        self.effective().iter().any(|entry| entry.kind == "link" && entry.node == id)
-    }
+    // --- linking, computers ----------------------------------------------------------------------
 
     /// Take in the network `old` this node was in: a `link` entry naming it, then its members
-    /// (`Log::carry_over`). Its members move onto this chain when it reaches them
-    /// (`Mesh::log_received`), so joining a second network links the two instead of leaving one.
+    /// ([`Log::carry_over`]). Its members move onto this log when it reaches them
+    /// (`Mesh::linked_log`), so joining a second network links the two instead of leaving one.
     pub fn link(&mut self, me: &Identity, old: &Log) {
         let Some(id) = old.id() else { return };
-        if self.id().as_deref() == Some(id.as_str()) {
+        if self.id() == Some(id) {
             return;
         }
-        if !self.linked(&id) {
-            self.append(me, "link", &id, "", Vec::new());
+        if !self.linked(id) {
+            self.append(me, "link", id, "");
         }
         self.carry_over(me, old);
     }
 
-    /// A `machine` for each computer of `old` this chain does not hold, then an `add` for each of
-    /// its members; one this chain revoked stays out (a member removed it, or it left).
+    /// A `machine` for each computer of `old` this log does not hold, then an `add` for each of its
+    /// members; one this log revoked stays out (a member removed it, or it left).
     pub fn carry_over(&mut self, me: &Identity, old: &Log) {
-        let machines = self.machines();
+        let was_in = |log: &Log, key: &str| log.brought_in.contains_key(key);
         for (key, name) in old.machines() {
-            if !machines.contains_key(&key) && !self.removed(&key) {
-                self.append(me, "machine", &key, &name, Vec::new());
+            if !self.machines().contains_key(key) && !self.removed(key) {
+                self.append(me, "machine", key, name);
             }
         }
-        let held = self.members();
-        let revoked: BTreeSet<String> = self.effective().iter().filter(|entry| entry.kind == "revoke").map(|entry| entry.node.clone()).collect();
-        for (node, member) in old.members() {
-            if !held.contains_key(&node) && !revoked.contains(&node) {
-                self.append(me, "add", &node, &member.name, member.addrs.clone());
+        for (node, member) in old.members().iter() {
+            if !self.is_member(node) && !was_in(self, node) {
+                self.append(me, "add", node, &member.name);
             }
         }
     }
 
-    /// The computers in this chain: machine key -> the computer's name. Every app on a computer
-    /// keeps its machine key (`crate::machine`); a machine key signs its own apps in.
-    pub fn machines(&self) -> BTreeMap<String, String> {
-        let mut machines = BTreeMap::new();
-        for entry in self.effective() {
-            match entry.kind.as_str() {
-                "machine" => {
-                    machines.insert(entry.node.clone(), entry.name.clone());
-                }
-                "revoke" => {
-                    machines.remove(&entry.node);
-                }
-                _ => {}
-            }
-        }
-        machines
-    }
-
-    /// Whether a member took `node` out (it comes back only by an invitation). A node that left
-    /// was revoked by itself or by its computer's machine key, and is not removed.
-    pub fn removed(&self, node: &str) -> bool {
-        let entries = self.effective();
-        let machine_keys: BTreeSet<&str> = entries.iter().filter(|entry| entry.kind == "machine").map(|entry| entry.node.as_str()).collect();
-        entries.iter().rev().find(|entry| entry.node == node && entry.kind != "link").is_some_and(|entry| entry.kind == "revoke" && entry.by != node && !machine_keys.contains(entry.by.as_str()))
+    /// The machine key of the computer a member is on: the key that signed it in, or that it
+    /// brought in.
+    pub fn machine_of(&self, node: &str) -> Option<&str> {
+        let signed_in = self.member(node).map(|member| member.by.as_str()).filter(|by| self.machines().contains_key(*by));
+        signed_in.or_else(|| self.view.brought.get(node).and_then(|keys| keys.iter().find(|key| self.machines().contains_key(*key))).map(String::as_str))
     }
 
     /// A member and everything of its computer, apps first and machine keys last: the machine
@@ -579,59 +601,93 @@ impl Log {
     /// that brought them in. Removing or leaving takes the whole computer out, or its machine key
     /// would sign its apps straight back in.
     pub fn computer_of(&self, node: &str) -> Vec<String> {
-        let members = self.members();
-        let machines = self.machines();
-        let entries = self.effective();
-        let brought = |key: &str, by: &str| entries.iter().any(|entry| entry.kind == "machine" && entry.node == key && entry.by == by);
-        let keys: Vec<String> = machines.keys().filter(|key| members.get(node).is_some_and(|member| &member.by == *key) || brought(key, node)).cloned().collect();
-        let mut apps = vec![node.to_owned()];
-        for (app, member) in &members {
-            if app != node && keys.iter().any(|key| &member.by == key || brought(key, app)) {
-                apps.push(app.clone());
-            }
+        let brought = |by: &str| self.view.brought.get(by).into_iter().flatten().filter(|key| self.machines().contains_key(*key));
+        let mut keys: BTreeSet<&str> = brought(node).map(String::as_str).collect();
+        keys.extend(self.member(node).map(|member| member.by.as_str()).filter(|by| self.machines().contains_key(*by)));
+        let mut computer = vec![node.to_owned()];
+        if !keys.is_empty() {
+            computer.extend(
+                self.members().iter().filter(|(app, member)| app.as_str() != node && (keys.contains(member.by.as_str()) || brought(app).any(|key| keys.contains(key.as_str())))).map(|(app, _)| app.clone()),
+            );
         }
-        apps.extend(keys);
-        apps
+        computer.extend(keys.into_iter().map(str::to_owned));
+        computer
     }
 
-    /// Fold in the computer's shared log (`crate::machine`): the longer copy of this chain; a
-    /// network that linked this one in, or that this computer is in (its machine key is in it),
-    /// with this app signed in by the machine key when it is not a member and this app's own
-    /// network linked in. Nothing changes for a copy of a network this chain already linked in, a
-    /// fork, or a network this computer is not in. True when this chain changed.
-    pub fn absorb(&mut self, me: &Identity, machine: &Identity, file: Log, name: &str, addrs: &[String]) -> bool {
-        let Some(theirs) = file.id() else { return false };
+    /// Fold in the computer's shared log (`crate::machine`): the entries of this network; or
+    /// another network that linked this one in, or that this computer is in (its machine key is in
+    /// it), when `stands` accepts it, with this app signed in by the machine key when it is not a
+    /// member and this app's own network linked in. Nothing changes for a copy of a network this
+    /// log already linked in, or a network this computer is not in. True when this log changed.
+    pub fn absorb(&mut self, me: &Identity, machine: &Identity, file: Vec<Entry>, name: &str, stands: impl FnOnce(&Log) -> bool) -> bool {
+        let Some(theirs) = file.first().map(Entry::hash) else { return false };
         let node = me.hex();
-        let mine = self.id();
-        if mine.as_deref() == Some(theirs.as_str()) {
-            let mut changed = self.merge(me, file.entries).unwrap_or(false);
-            changed |= self.sign_in(machine, &node, name, addrs);
+        if self.id() == Some(theirs.as_str()) {
+            let mut changed = self.take(file).is_ok_and(|taken| !taken.new.is_empty());
+            changed |= self.sign_in(machine, &node, name);
             return changed;
         }
-        if let Some(mine) = &mine
+        let mut candidate = Log::of(file);
+        if !stands(&candidate) {
+            return false;
+        }
+        if let Some(mine) = self.id()
             && self.linked(&theirs)
-            && !(file.linked(mine) && theirs < *mine)
+            && !(candidate.linked(mine) && theirs.as_str() < mine)
         {
             return false;
         }
-        let mut candidate = file;
-        if !candidate.sign_in(machine, &node, name, addrs) && !candidate.is_member(&node) {
+        if !candidate.sign_in(machine, &node, name) && !candidate.is_member(&node) {
             return false;
         }
         if self.members().len() > 1 {
             candidate.link(me, self);
         }
-        *self = candidate;
+        *self = candidate.replacing();
         true
     }
 
-    /// Sign this app in with its computer's machine key: when the key is in this chain, the app is
+    /// Move onto `theirs`, another network's log that took this one in (`link`), with the members
+    /// this one holds that it does not. `None`: the two are not linked, or this node is not in it;
+    /// false: it is this network that took the other in, whose copy is an old one. Two networks that
+    /// took each other in at once settle on the one with the smaller id.
+    pub fn move_onto(&mut self, me: &Identity, theirs: Vec<Entry>) -> Option<bool> {
+        let mut candidate = Log::of(theirs);
+        let (mine, other) = (self.id()?, candidate.id()?);
+        let took_mine = candidate.linked(mine);
+        if self.linked(other) && !(took_mine && other < mine) {
+            return Some(false);
+        }
+        if !took_mine || !candidate.is_member(&me.hex()) {
+            return None;
+        }
+        candidate.carry_over(me, self);
+        *self = candidate.replacing();
+        Some(true)
+    }
+
+    /// Take the log of the network this node was just let into in the place of its own; the members
+    /// of the one it was in come along ([`Log::link`]). An error: it is not that network's, or this
+    /// node is not in it.
+    pub fn adopt(&mut self, me: &Identity, network: &str, entries: Vec<Entry>) -> Result<(), String> {
+        let mut candidate = Log::of(entries);
+        if candidate.id() != Some(network) || !candidate.is_member(&me.hex()) {
+            return Err("the other side did not admit this node".to_owned());
+        }
+        if self.members().len() > 1 {
+            candidate.link(me, self);
+        }
+        *self = candidate.replacing();
+        Ok(())
+    }
+
+    /// Sign this app in with its computer's machine key: when the key is in this log, the app is
     /// not a member, and no member took the app out. True when an `add` was made.
-    fn sign_in(&mut self, machine: &Identity, node: &str, name: &str, addrs: &[String]) -> bool {
+    fn sign_in(&mut self, machine: &Identity, node: &str, name: &str) -> bool {
         if self.is_member(node) || !self.machines().contains_key(&machine.hex()) || self.removed(node) {
             return false;
         }
-        self.append(machine, "add", node, name, addrs.to_vec());
+        self.append(machine, "add", node, name);
         true
     }
 
@@ -643,14 +699,23 @@ impl Log {
         if self.members().len() < 2 || !self.is_member(&me.hex()) || self.machines().contains_key(&key) || self.removed(&key) {
             return false;
         }
-        self.append(me, "machine", &key, name, Vec::new());
+        self.append(me, "machine", &key, name);
         true
     }
+}
 
-    /// The first member (the founder) made this node's own cortex.
-    pub fn founded(&self) -> bool {
-        !self.entries.is_empty()
+/// Which of these entries carry a signature that stands, checked on every core when they are many
+/// (a computer that joins a large network takes its whole log at once).
+fn signatures(entries: &[(String, Entry)]) -> Vec<bool> {
+    let check = |part: &[(String, Entry)]| -> Vec<bool> { part.iter().map(|(_, entry)| entry.signed()).collect() };
+    if entries.len() < MANY {
+        return check(entries);
     }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = entries.chunks(entries.len().div_ceil(cores)).map(|part| (part.len(), scope.spawn(move || check(part)))).collect();
+        parts.into_iter().flat_map(|(len, part)| part.join().unwrap_or_else(|_| vec![false; len])).collect()
+    })
 }
 
 /// Where an earlier version kept the log.

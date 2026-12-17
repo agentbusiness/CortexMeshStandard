@@ -27,7 +27,7 @@ runs inside `plugin::run_plugin`: it says hello (`lifecycle::Hello`: name, versi
 contract, what it provides and subscribes to), then serves.
 
 Between members a QUIC connection (iroh, TLS 1.3 end to end) carries the same messages: every
-request is its own bidirectional stream on the ALPN `cortex/frame/1` (see [discovery](discovery.md)).
+request is its own bidirectional stream on the ALPN `cortex/frame/2` (see [discovery](discovery.md)).
 
 ## Contracts
 

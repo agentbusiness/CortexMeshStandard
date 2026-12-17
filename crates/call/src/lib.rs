@@ -10,7 +10,7 @@
 //!   It sends 20 ms of 48 kHz mono PCM and encoded video frames, and it gets the other
 //!   participants' PCM and video.
 //! - **Peers.** Each other computer someone is in the call on is a peer, reached over one live
-//!   connection of the mesh (`cortex/live/1`). Of the two computers, the one whose key sorts lower
+//!   connection of the mesh (`cortex/live/2`). Of the two computers, the one whose key sorts lower
 //!   dials ([`dial_peer`]) and the other accepts ([`Calls::serve_live`]); the other dials too a
 //!   few seconds later when no connection came, since it may know of the call on the lower one's
 //!   computer while that one never heard of it here. A computer the forwarder lists in the call is
@@ -83,7 +83,7 @@ mod forward_room;
 mod forward_unopened;
 mod forward_up;
 mod forward_video;
-mod forwarder_addr;
+mod forwarder_now;
 mod media_header;
 mod media_signed;
 mod new_encoder;
@@ -111,6 +111,7 @@ mod peer_unreachable;
 mod peer_up;
 mod peer_video;
 mod post_grant;
+mod reach_forwarder;
 mod read_carried;
 mod read_control;
 mod read_datagrams;
@@ -177,7 +178,7 @@ mod write_video;
 pub use forward_room::forward_room;
 pub use line::{LineHandle, LineNext, LinePut, VIDEO_QUEUE, VideoLine, line_drop, line_put, line_take, new_line, write_fresh};
 pub use pace::{PICTURES_LEAST, PICTURES_START, Pace, Paced, PathNow, path_now};
-pub use rooms::{Event, Forwarder, Present, Rooms, Share, Shown, Standing};
+pub use rooms::{Event, Forwarder, Joined, Present, Rooms, Share, Shown, Standing};
 pub use seat::Seat;
 pub use wire::{AUDIO, ForwardLine, ForwardMember, KEY_ASK_FIRST, KEY_ASK_LONGEST, SCREEN, SIGNATURE_BYTES, VIDEO, forward_alpn};
 
@@ -212,7 +213,7 @@ use forward_members::forward_members;
 use forward_unopened::forward_unopened;
 use forward_up::forward_up;
 use forward_video::forward_video;
-use forwarder_addr::forwarder_addr;
+use forwarder_now::forwarder_now;
 use media_header::media_header;
 use media_signed::media_signed;
 use new_encoder::new_encoder;
@@ -239,6 +240,7 @@ use peer_unreachable::peer_unreachable;
 use peer_up::peer_up;
 use peer_video::peer_video;
 use post_grant::post_grant;
+use reach_forwarder::reach_forwarder;
 use read_carried::read_carried;
 use read_control::read_control;
 use read_datagrams::read_datagrams;
@@ -403,7 +405,7 @@ impl Calls {
         take_seat::take_seat(self, room, call, who).await
     }
 
-    /// A live connection a member dialled (`cortex/live/1`, admitted by the mesh): the app's
+    /// A live connection a member dialled (`cortex/live/2`, admitted by the mesh): the app's
     /// [`cortex_mesh::Host::serve_live`] hands it here.
     pub async fn serve_live(self: Arc<Self>, node: String, connection: Connection) {
         serve_live::serve_live(self, node, connection).await;
@@ -448,6 +450,10 @@ enum ControlLine {
         #[serde(default)]
         hub: String,
     },
+    /// The writing computer wants the reading one to hand a call's media on
+    /// ([`ForwardLine::Join`], the first line of the forwarder's own wire): everything after it is
+    /// the forwarder's.
+    Join { room: String },
     /// Who it is in the call for now (an empty name keeps a place), its statements for them, and
     /// what it can decode. Checked like a hello: a computer speaks only for participants it has
     /// proved it speaks for.

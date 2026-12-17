@@ -114,7 +114,7 @@ fn sweep(dir: &Path) {
 impl Mesh {
     /// One file to a member's inbox, as a stream.
     pub async fn file_send(&self, node: &str, path: &str) -> Result<FileSent, RpcError> {
-        let connection = self.connection(node).ok_or_else(|| RpcError::new(codes::UNAVAILABLE, "the member is not reachable now").retryable())?;
+        let (connection, _used) = self.reach(node).await?;
         let source = PathBuf::from(path);
         let meta = tokio::fs::metadata(&source).await.map_err(|_| RpcError::not_found(format!("{path} is not on this computer")))?;
         let hash = {

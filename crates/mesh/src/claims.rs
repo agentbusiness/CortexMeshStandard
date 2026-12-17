@@ -29,8 +29,16 @@
 //! their sizes; only when none here is free does the call go to the local network, then farther
 //! (seen: a person's turn sent every step to a busy laptop over the relay while the model on its
 //! own computer waited free, each step taking minutes).
+//! **In a large network** this computer is connected to few members, and everyone's contact says
+//! which work it lends a model for (`crate::news`). A claim asks this computer and the members
+//! connected to it first; when none of them is free it asks others that lend for its tags, the
+//! nearest first, [`GROUP`] at a time and [`GROUPS`] times, reading each one's card as it asks.
+//! Finding nothing free it waits in the lines of the best [`GROUP`] and looks for a free model
+//! elsewhere every [`ELSEWHERE`], keeping its place in time. Among the models asked together the
+//! rules above hold.
 //! A claim whose tag no model has yet waits for one: it looks again whenever the models change
-//! (a model plugin here starts or swaps, a member connects, goes or sends its card), keeping its
+//! (a model plugin here starts or swaps, a member connects, goes, sends its card or says what it
+//! offers), keeping its
 //! place, so the longest waiting call of that tag is first when a tagged model comes up.
 //!
 //! Slots share one context pool, so a use also holds its part of that pool: the tokens its claim
@@ -69,6 +77,12 @@ const LOOK_AGAIN: Duration = Duration::from_millis(500);
 /// the connection is closed so the dial loop connects to the member again. A claim waiting in a
 /// member's line is not bounded; its answer comes when it is that call's turn.
 const MEMBER_ANSWER: Duration = Duration::from_secs(10);
+
+/// Members asked together for a model, how often a claim asks so many more before it waits, and how
+/// often a waiting one looks elsewhere again.
+const GROUP: usize = 6;
+const GROUPS: usize = 3;
+const ELSEWHERE: Duration = Duration::from_secs(10);
 
 /// Who uses this computer's models now, and who waits for them; each use and wait names its
 /// model (`plugin`), and each model has its own slots and its own line.
@@ -220,6 +234,21 @@ pub fn order(candidates: &mut [Candidate]) {
     candidates.sort_by(|a, b| {
         a.rank.cmp(&b.rank).then(a.tier.cmp(&b.tier)).then(b.weights.cmp(&a.weights)).then(b.cached.cmp(&a.cached)).then(b.tok_s.partial_cmp(&a.tok_s).unwrap_or(std::cmp::Ordering::Equal))
     });
+}
+
+/// A prompt of `tokens` goes only to a model whose conversation holds it; when none does, to the
+/// largest.
+fn hold_prompt(options: &mut Vec<Candidate>, tokens: u32) {
+    if tokens == 0 || options.iter().all(|option| option.window == 0) {
+        return;
+    }
+    let holds = |option: &Candidate| option.window == 0 || option.window >= tokens;
+    if options.iter().any(holds) {
+        options.retain(holds);
+    } else {
+        let largest = options.iter().map(|option| option.window).max().unwrap_or(0);
+        options.retain(|option| option.window == largest);
+    }
 }
 
 #[derive(Default)]
@@ -389,8 +418,8 @@ impl Mesh {
         info.file_bytes
     }
 
-    /// Every model tagged for one of `tags` the session could use, best first ([`order`]), with what
-    /// is known of each now.
+    /// Every model tagged for one of `tags` the session could use on this computer and on the
+    /// members connected to it, best first ([`order`]), with what is known of each now.
     /// A prompt of `tokens` goes only to a model whose conversation holds it (seen: an agent's
     /// 80k prompt sent to a member whose load holds 64k, and the run failed); when none does, to
     /// the largest.
@@ -443,41 +472,10 @@ impl Mesh {
                 }
             }
         }
-        let me = self.me.hex();
-        let cards = lock(&self.cards).clone();
-        let conns = self.connections();
-        for member in self.members().into_values().filter(|member| member.node != me) {
-            let Some(connection) = conns.get(&member.node) else { continue };
-            let Some(card) = cards.get(&member.node) else { continue };
-            let tier = self.tier_of(member.local, card, connection);
-            for model in &card.models {
-                let Some((rank, tag)) = ranked(&model.tags) else { continue };
-                let weights = self.weights_of(&member.node, &model.plugin, &model.model_id).await;
-                if member.local && model.loaded {
-                    loaded_here.push(options.len());
-                }
-                options.push(Candidate {
-                    node: member.node.clone(),
-                    plugin: model.plugin.clone(),
-                    tag,
-                    rank,
-                    name: member.name.clone(),
-                    model_id: model.model_id.clone(),
-                    tier,
-                    weights,
-                    window: model.ctx_total,
-                    slots: model.slots,
-                    busy: model.slots_busy,
-                    queued: model.queued,
-                    loaded: model.loaded,
-                    tok_s: model.tok_s,
-                    prefill_tok_s: model.prefill_tok_s,
-                    load_ms: model.load_ms,
-                    cached: last.as_deref() == Some(member.node.as_str()),
-                    answer: String::new(),
-                });
-            }
-        }
+        let connected: Vec<String> = self.connections().into_keys().collect();
+        let theirs = self.lent_by(&connected, tags, last.as_deref()).await;
+        loaded_here.extend(theirs.iter().enumerate().filter(|(_, option)| option.loaded && self.is_local(&option.node)).map(|(at, _)| options.len() + at));
+        options.extend(theirs);
         // A model of the claim's tags already in memory on this computer is used before this app
         // loads its own: the best of them takes the own model's place (tier 0, and its rank when
         // that is better), so a model is not loaded twice on one computer for the same work.
@@ -493,17 +491,88 @@ impl Mesh {
                 None => options.extend(own_cold),
             }
         }
-        if tokens > 0 && options.iter().any(|option| option.window > 0) {
-            let holds = |option: &Candidate| option.window == 0 || option.window >= tokens;
-            if options.iter().any(holds) {
-                options.retain(holds);
-            } else {
-                let largest = options.iter().map(|option| option.window).max().unwrap_or(0);
-                options.retain(|option| option.window == largest);
-            }
-        }
+        hold_prompt(&mut options, tokens);
         order(&mut options);
         options
+    }
+
+    /// The models these members lend for one of `tags`, as their cards say.
+    async fn lent_by(&self, nodes: &[String], tags: &[String], last: Option<&str>) -> Vec<Candidate> {
+        let connections = self.connections();
+        let read = futures_util::future::join_all(nodes.iter().map(|node| async move { (node, self.card_of(node).await) })).await;
+        let mut options = Vec::new();
+        for (node, card) in read {
+            let (Some(card), Some(member)) = (card, self.member(node)) else { continue };
+            let connection = connections.get(node).cloned().or_else(|| self.connection(node));
+            let tier = self.tier_of(member.local, &card, connection.as_ref());
+            for model in &card.models {
+                let Some((rank, tag)) = tags.iter().enumerate().find(|(_, tag)| model.tags.contains(tag)) else { continue };
+                options.push(Candidate {
+                    node: node.clone(),
+                    plugin: model.plugin.clone(),
+                    tag: tag.clone(),
+                    rank: rank as u32,
+                    name: member.name.clone(),
+                    model_id: model.model_id.clone(),
+                    tier,
+                    weights: self.weights_of(node, &model.plugin, &model.model_id).await,
+                    window: model.ctx_total,
+                    slots: model.slots,
+                    busy: model.slots_busy,
+                    queued: model.queued,
+                    loaded: model.loaded,
+                    tok_s: model.tok_s,
+                    prefill_tok_s: model.prefill_tok_s,
+                    load_ms: model.load_ms,
+                    cached: last == Some(node.as_str()),
+                    answer: String::new(),
+                });
+            }
+        }
+        options
+    }
+
+    /// Members not asked yet that lend for one of `tags`, the nearest first, [`GROUP`] at most.
+    fn lenders(&self, tags: &[String], asked: &HashSet<String>) -> Vec<String> {
+        let offers: Vec<String> = tags.iter().map(|tag| format!("{}{tag}", cortex_protocol::contracts::mesh::offers::MODEL)).collect();
+        let mut lenders = self.offering(&offers);
+        lenders.retain(|node| !asked.contains(node));
+        self.nearest_first(&mut lenders);
+        lenders.truncate(GROUP);
+        lenders
+    }
+
+    /// Ask the models one after another for one use, without waiting; the place of the first that
+    /// gave it.
+    async fn ask_each(&self, options: &mut [Candidate], session: &str, since: u64, foreground: bool, tokens: u32) -> Option<usize> {
+        for (index, option) in options.iter_mut().enumerate() {
+            option.answer = self.ask(&option.node, &option.plugin, session, &option.tag, since, foreground, tokens, false, CancellationToken::new()).await;
+            if option.answer == answers::GRANTED {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Wait in the line of every one of `options` until one gives the use (its place), or until
+    /// `cancel`, or, with `look_again`, for [`ELSEWHERE`]: every other line is left.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_in_lines(self: &Arc<Self>, options: &[Candidate], session: &str, since: u64, foreground: bool, tokens: u32, look_again: bool, cancel: &CancellationToken) -> Option<usize> {
+        let stop = cancel.child_token();
+        let waits = options.iter().enumerate().map(|(index, option)| {
+            let (mesh, node, plugin, session, tag, stop) = (self.clone(), option.node.clone(), option.plugin.clone(), session.to_owned(), option.tag.clone(), stop.clone());
+            Box::pin(async move { if mesh.ask(&node, &plugin, &session, &tag, since, foreground, tokens, true, stop).await == answers::GRANTED { Ok(index) } else { Err(()) } })
+        });
+        let wait = select_ok(waits);
+        let granted = if look_again { tokio::time::timeout(ELSEWHERE, wait).await.ok().and_then(Result::ok) } else { wait.await.ok() }.map(|(index, _)| index);
+        stop.cancel();
+        // A wait elsewhere may have been granted in the same moment: given back.
+        for (index, option) in options.iter().enumerate() {
+            if Some(index) != granted {
+                self.give_back_at(&option.node, session).await;
+            }
+        }
+        granted
     }
 
     /// Ask one computer's model `plugin` for one use for `tag`'s work (`wait`: until it is this
@@ -542,7 +611,8 @@ impl Mesh {
         if node.is_empty() {
             self.give_back("", session);
         } else {
-            let _ = self.call_member(node, "mesh.model.release", json!({"session_id": session}), None, CancellationToken::new()).await;
+            // A member that is not connected any more gave it back by itself.
+            let _ = self.call_connected(node, "mesh.model.release", json!({"session_id": session}), None, CancellationToken::new()).await;
         }
     }
 
@@ -565,65 +635,57 @@ impl Mesh {
         // The call's place in the line: when it began to wait.
         let since = now_ms();
         let tags = params.accepted();
-        // No model with the tag anywhere yet: the claim waits for one (a claim that does not wait
-        // hears `busy`).
-        let mut options = loop {
+        let last = lock(&self.claims.last).get(&session).cloned();
+        let (mut options, chosen, reason) = loop {
             let changed = self.claims.models_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let options = self.candidates(&session, &tags, params.tokens).await;
-            if !options.is_empty() {
-                break options;
+            let mut options = self.candidates(&session, &tags, params.tokens).await;
+            let mut chosen = self.ask_each(&mut options, &session, since, params.foreground, params.tokens).await;
+            // Nothing free near: others that lend for this work.
+            let mut asked: HashSet<String> = options.iter().map(|option| option.node.clone()).chain(self.connections().into_keys()).collect();
+            let mut elsewhere = false;
+            for _ in 0..GROUPS {
+                if chosen.is_some() {
+                    break;
+                }
+                let lenders = self.lenders(&tags, &asked);
+                if lenders.is_empty() {
+                    break;
+                }
+                elsewhere = true;
+                let mut more = self.lent_by(&lenders, &tags, last.as_deref()).await;
+                asked.extend(lenders);
+                hold_prompt(&mut more, params.tokens);
+                order(&mut more);
+                let first = options.len();
+                chosen = self.ask_each(&mut more, &session, since, params.foreground, params.tokens).await.map(|index| first + index);
+                options.extend(more);
+            }
+            if let Some(index) = chosen {
+                break (options, index, reasons::FREE);
             }
             if !params.wait {
-                return Ok(Placement { tier: "busy".to_owned(), ..Placement::default() });
+                return Ok(Placement { tier: "busy".to_owned(), candidates: options, ..Placement::default() });
             }
-            tokio::select! {
-                _ = changed => {}
-                _ = cancel.cancelled() => return Err(RpcError::new(codes::CANCELLED, "cancelled while waiting for a model tagged for this work")),
+            if options.is_empty() {
+                // No model with the tag anywhere yet: the claim waits for one.
+                tokio::select! {
+                    _ = changed => continue,
+                    _ = cancel.cancelled() => return Err(RpcError::new(codes::CANCELLED, "cancelled while waiting for a model tagged for this work")),
+                }
+            }
+            if elsewhere {
+                order(&mut options);
+                options.truncate(GROUP);
+            }
+            // Nothing free: wait at every model; the first grant wins.
+            match self.wait_in_lines(&options, &session, since, params.foreground, params.tokens, elsewhere, &cancel).await {
+                Some(index) => break (options, index, reasons::TURN),
+                None if elsewhere && !cancel.is_cancelled() => {}
+                None => return Err(RpcError::new(codes::CANCELLED, "cancelled while waiting for a free model")),
             }
         };
-        let mut chosen = None;
-        for (index, option) in options.iter_mut().enumerate() {
-            option.answer = self.ask(&option.node, &option.plugin, &session, &option.tag, since, params.foreground, params.tokens, false, CancellationToken::new()).await;
-            if option.answer == answers::GRANTED {
-                chosen = Some(index);
-                break;
-            }
-        }
-        if chosen.is_none() && !params.wait {
-            return Ok(Placement { tier: "busy".to_owned(), candidates: options, ..Placement::default() });
-        }
-        let reason = if chosen.is_some() { reasons::FREE } else { reasons::TURN };
-        if chosen.is_none() {
-            // Nothing free: wait at every model; the first grant wins.
-            let stop = cancel.child_token();
-            let waits = options.iter().enumerate().map(|(index, option)| {
-                let mesh = self.clone();
-                let node = option.node.clone();
-                let plugin = option.plugin.clone();
-                let session = session.clone();
-                let tag = option.tag.clone();
-                let stop = stop.clone();
-                Box::pin(async move { if mesh.ask(&node, &plugin, &session, &tag, since, params.foreground, params.tokens, true, stop).await == answers::GRANTED { Ok(index) } else { Err(()) } })
-            });
-            let outcome = select_ok(waits).await;
-            stop.cancel();
-            let Ok((index, _)) = outcome else {
-                for option in &options {
-                    self.give_back_at(&option.node, &session).await;
-                }
-                return Err(RpcError::new(codes::CANCELLED, "cancelled while waiting for a free model"));
-            };
-            // A wait elsewhere may have been granted in the same moment: given back.
-            for (other, option) in options.iter().enumerate() {
-                if other != index {
-                    self.give_back_at(&option.node, &session).await;
-                }
-            }
-            chosen = Some(index);
-        }
-        let chosen = chosen.unwrap_or(0);
         // Each other model keeps what it answered when it was first asked.
         options[chosen].answer = answers::GRANTED.to_owned();
         let waited_ms = now_ms().saturating_sub(since);

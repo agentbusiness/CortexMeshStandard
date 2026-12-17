@@ -3,7 +3,7 @@
 `cortex-call` carries a call's voice, video, shared screens and control of a shared screen between
 the computers of a mesh. An app says which rooms it has and who is in their calls (`Rooms`); its
 clients (a page, a window) each hold a seat (`Seat`). Everything between computers goes over the
-mesh's own encrypted live connections (`cortex/live/1`) and, where the app has one, the call
+mesh's own encrypted live connections (`cortex/live/2`) and, where the app has one, the call
 forwarder (`docs/relay.md`). No outside service is involved.
 
 ## What an app does
@@ -27,7 +27,8 @@ them, the same text on every computer.
 | Method | Answers |
 |---|---|
 | `mesh()` | the mesh this computer is on now |
-| `forwarder()` | the call forwarder to use (`Forwarder { id, relay }`), or none |
+| `forwarder(room, call, tried)` | the call forwarder this call uses, after `tried` that could not be reached: a program (`Forwarder::Program { id, relay }`) or a member of the mesh (`Forwarder::Member`), or none; the same on every computer of the call |
+| `forward(joined)` | a member asks this computer to hand on a call's media: an app that does gives it to its `cortex_call_forwarder::Forwarding`; unless it says otherwise the connection is closed |
 | `present(room, call)` | who the app knows in the call and on which computer (`Present`: `In`, `Away`, `Out`); from memory, no await |
 | `proofs(room)` | this computer's statements that it speaks for its participants in the room's call, and what else shows they belong in it; sent with every hello |
 | `proven(room, node, proofs)` | the participants `node` proved it speaks for; asked before `members` |
@@ -101,7 +102,10 @@ media here and is the only thing that touches it. It ends when nobody is in the 
   of each other find each other. A computer is sent this computer's media through it when the call has three
   computers or more, or when the only path to it is a relay, once both are connected to the
   forwarder and keys were told; a way must hold for 3 s before it is taken, the way back is taken
-  at once.
+  at once. Computers hand media on to each other only on the same forwarder, so every computer of a
+  call is to be told the same one. When the first the app names cannot be reached the next one it
+  names is dialled at once, and the first is tried again every 30 s: when it answers, the computer
+  moves over to it.
 - **The carried way.** When a dial finds no way to a computer the forwarder lists, the forwarder
   carries the two. The one whose key sorts lower opens a session (the other asks it to, `ask`):
   each makes an X25519 key for it and signs it with its mesh key, over the call, both computers
@@ -120,7 +124,7 @@ media here and is the only thing that touches it. It ends when nobody is in the 
 Integers are big-endian between computers and little-endian to and from clients. The bytes are
 the same as before the engine moved into the SDK.
 
-**Between computers** (`cortex/live/1`):
+**Between computers** (`cortex/live/2`):
 - The first bidirectional stream is the control stream: lines of JSON, each ending in `\n`,
   tagged by `t`: `hello {room, call, people, proofs, decodes, hub}`, `people {people, proofs,
   decodes}`, `keyframe {email, screen}`, `control {from, to, action}`, `control_state {from, to,
@@ -132,6 +136,8 @@ the same as before the engine moved into the SDK.
   screen}]`, then frames `[length u32][layer][key][timestamp u64][frame]`.
 
 **To the forwarder** (ALPN `<software>/forward/1`, the software being `Config::software`):
+- A member of the mesh that forwards is dialled on `cortex/live/2` instead; its first line, `join`,
+  tells it from a call's own connection, and everything after it is the same.
 - A control stream of JSON lines: `join {room}` (the call's name on the forwarder: hex SHA-256 of
   `<software> call forwarding 1\n`, the room, `\n` and the call; `forward_room`), `to {nodes}`,
   `members {members: [{node, slot}]}`, `keyframe {place, kind}`, `members_again {}` (a computer

@@ -78,6 +78,20 @@ pub trait Host: Send + Sync + 'static {
     /// An event of the mesh, to the app's subscribers.
     fn publish(&self, topic: &str, data: Value);
 
+    /// A member said something to the whole network under a topic of the app's own
+    /// ([`Mesh::publish_news`]); no `data`: it took back what it said there before.
+    fn news(&self, topic: &str, key: &str, node: &str, data: Option<Value>) {
+        let _ = (topic, key, node, data);
+    }
+
+    /// Whether `proof` shows that a member is one of the computers that are always on
+    /// ([`Mesh::set_server`]): they are sought as neighbours and take many, so the app accepts only
+    /// what someone who may say so signed. An app without such computers accepts none.
+    fn server_stands(&self, node: &str, proof: &str) -> bool {
+        let _ = (node, proof);
+        false
+    }
+
     /// What only the app knows about itself, added to this computer's card after the mesh built it.
     fn amend_card<'a>(&'a self, card: &'a mut Card) -> BoxFuture<'a, ()> {
         let _ = card;
@@ -116,7 +130,7 @@ pub trait Host: Send + Sync + 'static {
         Box::pin(async {})
     }
 
-    /// A member's live connection (`cortex/live/1`), already admitted. An app without live media
+    /// A member's live connection (`cortex/live/2`), already admitted. An app without live media
     /// closes it, and the member's app stops asking.
     fn serve_live(&self, node: String, connection: Connection) -> BoxFuture<'static, ()> {
         let _ = node;

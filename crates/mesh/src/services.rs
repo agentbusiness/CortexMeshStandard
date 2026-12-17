@@ -17,7 +17,7 @@
 
 use crate::host::Ctx;
 use crate::service::{Mesh, lock};
-use cortex_protocol::contracts::mesh::{Card, OfferedService, ServiceCallParams, ServiceCard, ServicesResult};
+use cortex_protocol::contracts::mesh::{Card, OfferedService, ServiceCallParams, ServiceCard, ServicesResult, offers};
 use cortex_protocol::contracts::service::{self as svc, Access, Audience, Caller, Share, ShareList};
 use cortex_protocol::{RpcError, codes};
 use serde_json::{Value, json};
@@ -29,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 /// How long a member has to say what it shares.
 const SHARES_ASK: Duration = Duration::from_secs(3);
+/// Members that are there but not connected, asked for each service they offer.
+const SOME: usize = 3;
 /// How long after an ask that went unanswered the member is asked again.
 const SHARES_RETRY: Duration = Duration::from_secs(60);
 
@@ -204,6 +206,8 @@ impl Mesh {
     /// close), and one missed answer must not hide a member until its card changes (seen: two
     /// computers that asked each other just after one joined never listed each other).
     async fn member_shares(&self, node: &str) -> Vec<Share> {
+        // A member that does not give its card by itself is asked for it first.
+        self.card_of(node).await;
         let updated = lock(&self.cards).get(node).map(|card| card.updated_ms).unwrap_or(0);
         let known = lock(&self.services.theirs).get(node).cloned();
         if let Some((at, shares, retry)) = &known
@@ -226,21 +230,23 @@ impl Mesh {
 
     /// A member's card read from it now (`mesh.card`), taken in as if it had pushed it; `None`
     /// when it does not answer within [`SHARES_ASK`] or its card cannot be read.
-    async fn card_of_member(&self, node: &str) -> Option<Card> {
+    pub(crate) async fn card_of_member(&self, node: &str) -> Option<Card> {
         let asked = tokio::time::timeout(SHARES_ASK, self.call_member(node, "mesh.card", json!({}), None, CancellationToken::new())).await;
         let card: Card = serde_json::from_value(asked.ok()?.ok()?).ok()?;
         self.card_received(node, card.clone());
         Some(card)
     }
 
-    /// Every service this computer and its members offer, and what a call from here may do there.
+    /// The services of this computer, of the apps on it and of the members it is connected to, and
+    /// for each other service the network has, some of the members that offer it ([`SOME`]): a large
+    /// network has the same services everywhere. Each with what a call from here may do there.
     pub async fn services(&self) -> ServicesResult {
-        self.services_of(None).await
+        self.services_of(None, None).await
     }
 
-    /// The services of this computer and of its members, or of one member only (`only`): a call
-    /// to a named member asks nothing of the others. The members are asked at once, not in turn.
-    async fn services_of(&self, only: Option<&str>) -> ServicesResult {
+    /// [`Mesh::services`], or one member's (`only`), or one service's (`service`): a call to a named
+    /// member asks nothing of the others. The members are asked at once, not in turn.
+    async fn services_of(&self, only: Option<&str>, service: Option<&str>) -> ServicesResult {
         let me = self.me.hex();
         let mut out: Vec<OfferedService> = self
             .local_shares()
@@ -249,20 +255,10 @@ impl Mesh {
             .map(|share| OfferedService { node: me.clone(), name: self.name(), here: true, local: true, reachable: true, share, access: vec![Access::Read, Access::Edit, Access::Run, Access::Send] })
             .collect();
         let mine: Vec<String> = out.iter().map(|offer| offer.share.service.clone()).collect();
-        let peers: Vec<(String, String, bool, bool)> = self
-            .members()
-            .into_values()
-            .filter(|member| member.node != me && only.is_none_or(|node| member.node == node))
-            .map(|member| {
-                let offers = lock(&self.cards).get(&member.node).is_some_and(|card| !card.services.is_empty());
-                (member.node.clone(), member.name.clone(), member.local, offers)
-            })
-            .filter(|(_, _, _, offers)| *offers)
-            .collect();
-        let asked =
-            futures_util::future::join_all(peers.iter().map(|(node, ..)| async move { if self.connection(node).is_some() { (true, self.member_shares(node).await) } else { (false, Vec::new()) } }))
-                .await;
-        for ((node, name, local, _), (reachable, shares)) in peers.into_iter().zip(asked) {
+        let members = self.members();
+        let peers: Vec<(String, String, bool)> = self.offerers(only, service).into_iter().filter_map(|node| members.get(&node)).map(|member| (member.node.clone(), member.name.clone(), member.local)).collect();
+        let asked = futures_util::future::join_all(peers.iter().map(|(node, ..)| async move { if self.online(node) { (true, self.member_shares(node).await) } else { (false, Vec::new()) } })).await;
+        for ((node, name, local), (reachable, shares)) in peers.into_iter().zip(asked) {
             for share in shares {
                 // A peers-only service is for the apps that share it too.
                 if share.audience == Audience::Peers && !mine.contains(&share.service) {
@@ -275,6 +271,37 @@ impl Mesh {
         ServicesResult { services: out }
     }
 
+    /// The members whose services are asked for (see [`Mesh::services`]).
+    fn offerers(&self, only: Option<&str>, service: Option<&str>) -> Vec<String> {
+        let me = self.me.hex();
+        if let Some(node) = only {
+            return if node == me { Vec::new() } else { vec![node.to_owned()] };
+        }
+        let connected = self.connections();
+        let mut offerers: Vec<String> = self.read_cards(|cards| {
+            let offers = |card: &Card| card.services.iter().any(|offered| service.is_none_or(|service| offered.service == service));
+            cards.iter().filter(|(node, card)| connected.contains_key(*node) && offers(card)).map(|(node, _)| node.clone()).collect()
+        });
+        // How many more of each service's members are asked.
+        let mut more: HashMap<String, usize> = HashMap::new();
+        self.read_contacts(|contacts| {
+            for (node, contact) in contacts.filter(|(node, _)| **node != me && !connected.contains_key(*node)) {
+                let mut asked = false;
+                for offered in contact.offers.iter().filter_map(|offer| offer.strip_prefix(offers::SERVICE)).filter(|offered| service.is_none_or(|service| *offered == service)) {
+                    let some = more.entry(offered.to_owned()).or_default();
+                    if *some < SOME {
+                        *some += 1;
+                        asked = true;
+                    }
+                }
+                if asked {
+                    offerers.push(node.clone());
+                }
+            }
+        });
+        offerers
+    }
+
     /// One call of a shared service from this computer: to this app's own plugin, or to the
     /// provider the rules allow (`edit` and `run` on this machine only).
     pub async fn service_call(&self, mut params: ServiceCallParams, items: mpsc::UnboundedSender<Value>, cancel: CancellationToken) -> Result<Value, RpcError> {
@@ -284,7 +311,7 @@ impl Mesh {
         if !params.node.is_empty() {
             params.node = self.resolve_node(&params.node).ok_or_else(|| RpcError::not_found("no such member"))?;
         }
-        let offered = self.services_of(Some(params.node.as_str()).filter(|node| !node.is_empty())).await.services;
+        let offered = self.services_of(Some(params.node.as_str()).filter(|node| !node.is_empty()), Some(&service)).await.services;
         let fits = |offer: &&OfferedService| offer.share.service == service && offer.share.method(&params.method).is_some() && offer.reachable;
         let chosen = if params.node.is_empty() {
             // This app first, then another app on this machine; a read may go anywhere.

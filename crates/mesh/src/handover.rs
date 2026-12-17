@@ -43,10 +43,10 @@ impl Mesh {
     /// before this one (0, in place of this app's own), another app on this computer (1), a
     /// computer on the local network (2), one farther (3). This computer comes first in every
     /// case: a call runs here when a model here is free, and goes out only when none is.
-    pub(crate) fn tier_of(&self, local: bool, card: &Card, connection: &iroh::endpoint::Connection) -> u8 {
+    pub(crate) fn tier_of(&self, local: bool, card: &Card, connection: Option<&iroh::endpoint::Connection>) -> u8 {
         if local {
             if self.serves_before_me(card) { 0 } else { 1 }
-        } else if Self::path_of(connection).0 == "lan" {
+        } else if connection.is_some_and(|connection| Self::path_of(connection).0 == "lan") {
             2
         } else {
             3
@@ -58,13 +58,14 @@ impl Mesh {
         if !self.config.hands_over {
             return Vec::new();
         }
-        let cards = lock(&self.cards).clone();
         let conns = self.connections();
+        let cards = lock(&self.cards);
         let mut above = Vec::new();
-        for member in self.members().into_values().filter(|member| member.local && conns.contains_key(&member.node)) {
-            let Some(card) = cards.get(&member.node).filter(|card| self.serves_before_me(card)) else { continue };
+        let local: Vec<String> = lock(&self.local).keys().cloned().collect();
+        for node in local.into_iter().filter(|node| conns.contains_key(node)) {
+            let Some(card) = cards.get(&node).filter(|card| self.serves_before_me(card)) else { continue };
             let priority = sharing_priority(card);
-            above.extend(card.models.iter().map(|model| Server { priority, node: member.node.clone(), model: model.clone() }));
+            above.extend(card.models.iter().map(|model| Server { priority, node: node.clone(), model: model.clone() }));
         }
         above
     }

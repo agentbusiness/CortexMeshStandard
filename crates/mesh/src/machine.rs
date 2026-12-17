@@ -9,11 +9,13 @@
 //!   in the network by itself: no invitation, no other app running.
 //! - **The shared log** (`~/.cortex-network/network.json`, the folder 0700 and the file 0600;
 //!   `CORTEX_NETWORK_DIR` moves the folder): the membership log as the app that changed it last
-//!   left it. Every app reads it at start and every 15 s, and writes it whenever its own log
-//!   changes. It holds public keys and signatures only: a copy of it lets nobody in.
-//! - **The rollback guard** (`cortex-network log` in the Keychain): the id, length and last hash of
-//!   the log written last. A file that does not reach it (an older copy put back, say to bring in
-//!   a computer a member removed) is not read, and a write never shortens the file.
+//!   left it. Every app looks at it at start and every 15 s, reads it when it changed, and writes it
+//!   when its own log holds what the file does not (at once when it joins or leaves a network). It
+//!   holds public keys and signatures only: a copy of it lets nobody in.
+//! - **The rollback guard** (`cortex-network log` in the Keychain): the id, length and heads of the
+//!   log written last. Another network's file that does not reach it (an older copy put back, say to
+//!   bring in a computer a member removed) is not taken, and a write never loses an entry of the
+//!   file.
 //!
 //! Each app stays its own member with its own key, connection, card and resources: its model is
 //! its own and is lent as its own. The machine key only says which computer the apps are on.
@@ -25,7 +27,9 @@ use crate::identity::{Identity, kept_get, kept_set};
 use crate::members::{Entry, Log};
 use crate::service::{Mesh, lock};
 use cortex_local::{network, owner};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 /// The shared log's file in the folder.
 const LOG_FILE: &str = "network.json";
@@ -51,62 +55,58 @@ fn guard_account() -> Option<String> {
     Some(owner::home()?.display().to_string())
 }
 
-/// The shared log, when it is this person's, valid, and not older than the guard.
-fn read_log() -> Option<Log> {
-    let path = network::private_dir()?.join(LOG_FILE);
-    if !std::fs::metadata(&path).is_ok_and(|meta| owner::mine_alone(&meta)) {
-        return None;
-    }
-    let entries: Vec<Entry> = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-    let mut log = Log { entries };
-    log.validate().ok()?;
-    if !reaches_guard(&log) {
-        tracing::warn!("the shared membership log is older than the one written last; it is not read");
-        return None;
-    }
-    Some(log)
+/// A file as it was last looked at: when it was written, and how long it is.
+type Stamp = (SystemTime, u64);
+
+/// What this app knows of the shared file: the file as it read or wrote it last, and how many of its
+/// own log's entries went into it, with the network they were of.
+#[derive(Default)]
+pub(crate) struct Shared {
+    seen: Option<Stamp>,
+    written: Option<(String, usize)>,
 }
 
-/// Whether `log` is at least the log written last: the same chain at least as long and with the
-/// same entry at the guard's length, or a chain that linked that one in. No guard: true.
+fn path() -> Option<PathBuf> {
+    Some(network::private_dir()?.join(LOG_FILE))
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    owner::mine_alone(&meta).then(|| Some((meta.modified().ok()?, meta.len()))).flatten()
+}
+
+fn entries_in(path: &Path) -> Option<Vec<Entry>> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Whether `log` is at least the log written last: the same network with every entry that was the
+/// last then, or one that linked that network in. No guard: true.
 fn reaches_guard(log: &Log) -> bool {
     let Some(text) = guard_account().and_then(|account| kept_get(GUARD, &account)) else { return true };
     let mut parts = text.splitn(3, ':');
-    let (Some(id), Some(len), Some(head)) = (parts.next(), parts.next().and_then(|len| len.parse::<usize>().ok()), parts.next()) else { return true };
-    if log.linked(id) {
-        return true;
+    let (Some(id), Some(len), Some(heads)) = (parts.next(), parts.next().and_then(|len| len.parse::<usize>().ok()), parts.next()) else { return true };
+    let stands = log.linked(id) || (log.id() == Some(id) && log.entries().len() >= len && heads.split(',').all(|head| log.holds_entry(head)));
+    if !stands {
+        tracing::warn!("the shared membership log is older than the one written last; it is not taken");
     }
-    log.id().as_deref() == Some(id) && len >= 1 && log.entries.get(len - 1).is_some_and(|entry| entry.hash() == head)
+    stands
 }
 
-/// Leave `log` in the shared folder, and raise the guard to it. A file of the same chain that is
-/// longer, or of a chain that linked this one in, is newer and stays.
-pub fn write_log(log: &Log) {
-    let (Some(dir), Some(id), Some(last)) = (network::private_dir(), log.id(), log.entries.last()) else { return };
-    let path = dir.join(LOG_FILE);
-    if let Some(current) = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Vec<Entry>>(&bytes).ok()) {
-        if current == log.entries {
-            return;
-        }
-        let current = Log { entries: current };
-        let same = current.id().as_deref() == Some(id.as_str());
-        if (same && current.entries.len() > log.entries.len()) || current.linked(&id) {
-            return;
-        }
-    }
-    let Ok(text) = serde_json::to_vec(&log.entries) else { return };
-    let tmp = path.with_extension("json.tmp");
+/// Put the entries into the shared file, and raise the guard to them.
+fn write(path: &Path, entries: &[Entry], guard: &str) -> bool {
     use std::io::Write;
+    let Ok(text) = serde_json::to_vec(entries) else { return false };
+    let tmp = path.with_extension("json.tmp");
     let written = owner::create_closed(&tmp).and_then(|mut out| out.write_all(&text));
-    if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+    if written.is_err() || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
         tracing::warn!("the shared membership log could not be written");
-        return;
+        return false;
     }
-    let guard = format!("{id}:{}:{}", log.entries.len(), last.hash());
-    if !guard_account().is_some_and(|account| kept_set(GUARD, &account, &guard)) {
+    if !guard_account().is_some_and(|account| kept_set(GUARD, &account, guard)) {
         tracing::warn!("the shared membership log's guard could not be kept");
     }
+    true
 }
 
 impl Mesh {
@@ -119,32 +119,80 @@ impl Mesh {
             return;
         }
         let Some(machine) = identity() else { return };
+        let file = self.read_shared();
         let name = self.name();
-        let addrs: Vec<String> = self.my_addr().and_then(|addr| serde_json::to_string(&addr).ok()).into_iter().collect();
-        let file = read_log();
         let changed = {
             let mut log = lock(&self.log);
-            let mut changed = file.is_some_and(|file| log.absorb(&self.me, machine, file, &name, &addrs));
-            changed |= log.bring_machine(&self.me, machine, &name);
-            changed
+            let absorbed = file.is_some_and(|file| log.absorb(&self.me, machine, file, &name, reaches_guard));
+            log.bring_machine(&self.me, machine, &name) | absorbed
         };
-        if !changed {
-            if self.network().is_some() {
-                let entries = self.log_entries();
-                write_log(&Log { entries });
-            }
-            return;
-        }
-        if !self.in_log(&self.me.hex()) {
+        if !self.in_log(&self.me.hex()) && changed {
             // The computer left, or a member removed it: this app is alone again.
             tracing::info!("this computer is no longer in its network");
             self.forget_network();
             return;
         }
-        tracing::info!("this app took its place in its computer's network");
-        self.save_log();
-        self.notify("members");
-        self.push_log().await;
-        self.reach_all();
+        if self.network().is_some() {
+            self.share_log();
+        }
+        if changed {
+            self.log_changed();
+            self.spread_log(None).await;
+            self.look_for_neighbours();
+        }
+    }
+
+    /// The shared log, when it changed since this app last looked.
+    fn read_shared(&self) -> Option<Vec<Entry>> {
+        let path = path()?;
+        let stamp = stamp(&path)?;
+        if lock(&self.shared).seen == Some(stamp) {
+            return None;
+        }
+        let entries = entries_in(&path)?;
+        lock(&self.shared).seen = Some(stamp);
+        Some(entries)
+    }
+
+    /// Leave this log in the shared folder when it holds what was not written there yet. A file with
+    /// entries this log lacks, or of a network that linked this one in, is newer and stays: it is
+    /// read with the next look.
+    fn share_log(&self) {
+        let Some(path) = path() else { return };
+        let (entries, id, guard) = {
+            let log = lock(&self.log);
+            let Some(id) = log.id() else { return };
+            if lock(&self.shared).written.as_ref().is_some_and(|(of, upto)| of == id && *upto == log.entries().len()) {
+                return;
+            }
+            (log.entries().to_vec(), id.to_owned(), format!("{id}:{}:{}", log.entries().len(), log.heads().join(",")))
+        };
+        let held = entries_in(&path).unwrap_or_default();
+        if held.len() != entries.len() || held != entries {
+            let newer = {
+                let log = lock(&self.log);
+                if held.first().map(Entry::hash).is_some_and(|theirs| theirs == id) {
+                    held.iter().any(|entry| !log.holds_entry(&entry.hash()))
+                } else {
+                    held.iter().any(|entry| entry.kind == "link" && entry.node == id)
+                }
+            };
+            if newer {
+                lock(&self.shared).seen = None;
+                return;
+            }
+            if !write(&path, &entries, &guard) {
+                return;
+            }
+        }
+        *lock(&self.shared) = Shared { seen: stamp(&path), written: Some((id, entries.len())) };
+    }
+
+    /// The other apps on this computer learn from the shared log that this one left its network, or
+    /// was taken out of it.
+    pub(crate) fn leave_for_apps(&self) {
+        if lock(&self.log).entries().len() > 1 {
+            self.share_log();
+        }
     }
 }

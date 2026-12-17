@@ -46,7 +46,7 @@ package's README says how).
 ## How it works
 
 - [The wire](docs/protocol.md): messages, connections, contracts and their versions
-- [Identity, pairing and membership](docs/discovery.md)
+- [Identity, membership and finding each other](docs/discovery.md)
 - [Cards](docs/cards.md)
 - [Claims and lending](docs/claims.md)
 - [Handover between apps on one computer](docs/handover.md)
