@@ -1,6 +1,4 @@
-use serde_json::json;
-
-use super::{ControlLine, HubState, SeatOut, SenderKey};
+use super::{ControlLine, HubState, SenderKey, ask_key};
 
 /// A client here could not decode the picture of the sender at `index` (their camera, or their
 /// shared screen) and asks for a key frame of it: that participant's client is asked when they are on
@@ -11,14 +9,10 @@ pub(super) fn seat_keyframe(state: &HubState, asker: &str, index: usize, screen:
         return;
     }
     match state.senders.get(index).and_then(Option::as_ref) {
-        Some(SenderKey::Here(who)) => {
-            if let Some(seat) = state.seats.get(who) {
-                let _ = seat.out.try_send(SeatOut::Text(json!({ "t": "keyframe", "screen": screen }).to_string()));
-            }
-        }
-        Some(SenderKey::There { node, who }) => {
+        Some(SenderKey::Here(source)) => ask_key(&state.seats, source, screen),
+        Some(SenderKey::There { node, source }) => {
             if let Some(peer) = state.peers.get(node) {
-                let _ = peer.control.try_send(ControlLine::Keyframe { who: who.clone(), screen });
+                let _ = peer.control.try_send(ControlLine::Keyframe { who: source.who.clone(), screen, companion: source.companion });
             }
         }
         None => {}

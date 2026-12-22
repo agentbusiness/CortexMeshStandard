@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.1.0
+
+- **A client can send a companion into a call** (`cortex-call`; `docs/calls.md`, *A companion*): a
+  second voice and picture beside its own, shown to everyone as a sender marked `companion` with the
+  participant whose client sends it. The seat's text `companion {on}` begins and ends it; binary
+  `0x05` and `0x06` carry it. Nothing changes for an app that sends none, except that `senders` and
+  `keyframe` to a client now say `companion` (`false` for everything there was).
+- **On the wire**, additive: `companions` in `hello` and `people`, `companion` in `keyframe`. A
+  computer on 3.0.0 in the same call neither hears nor sees a companion, and everything else is as
+  it was. The call forwarder is unchanged.
+- What an app must do: a client that reads `senders` by the participant's name keeps those marked
+  `companion` apart.
+
 ## 3.0.0
 
 A network of any size, without a server. **Every app must be updated: versions before 3 cannot talk

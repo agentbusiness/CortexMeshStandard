@@ -1,19 +1,19 @@
 use bytes::{BufMut, BytesMut};
 
-use super::{AUDIO, FRAME_SAMPLES, HubState, PCM_BYTES, SenderKey, VOICE_WAITING_MOST, client_audio, sender_index, voice_to_forwarder};
+use super::{AUDIO, FRAME_SAMPLES, HubState, PCM_BYTES, SenderKey, Source, VOICE_WAITING_MOST, client_audio, place_of, sender_index, voice_to_forwarder};
 
-/// 20 ms of a client's voice: to the other clients here as it is, and to every other computer in the
+/// 20 ms of a client's voice, or of its companion's: to the other clients here as it is, and to every other computer in the
 /// call as one Opus datagram `[0x01][place][number u16 BE][packet]`. A computer whose path
 /// already has voice waiting is not sent this packet: voice is never queued behind itself. The
 /// computers reached through the forwarder get it from there, sealed (`voice_to_forwarder`).
-pub(super) fn seat_audio(state: &mut HubState, who: &str, pcm: &[u8]) {
-    if pcm.len() != PCM_BYTES || !state.seats.contains_key(who) {
+pub(super) fn seat_audio(state: &mut HubState, source: &Source, pcm: &[u8]) {
+    if pcm.len() != PCM_BYTES || state.seats.get(&source.who).is_none_or(|seat| source.companion && seat.companion.is_none()) {
         return;
     }
-    if let Some(index) = sender_index(state, SenderKey::Here(who.to_string())) {
+    if let Some(index) = sender_index(state, SenderKey::Here(source.clone())) {
         let message = client_audio(index, pcm);
         for (other, seat) in &state.seats {
-            if other != who {
+            if *other != source.who {
                 let _ = seat.out.try_send(message.clone());
             }
         }
@@ -21,28 +21,29 @@ pub(super) fn seat_audio(state: &mut HubState, who: &str, pcm: &[u8]) {
     if state.peers.is_empty() {
         return;
     }
-    let Some(place) = state.participants.iter().position(|participant| participant == who).and_then(|place| u8::try_from(place).ok()) else { return };
-    let Some(seat) = state.seats.get_mut(who) else { return };
+    let Some(place) = place_of(&state.participants, &state.companions, source) else { return };
+    let Some(seat) = state.seats.get_mut(&source.who) else { return };
+    let Some(encoder) = (if source.companion { seat.companion.as_mut() } else { Some(&mut seat.encoder) }) else { return };
     let mut samples = [0u16; FRAME_SAMPLES];
     for (sample, pair) in samples.iter_mut().zip(pcm.chunks_exact(2)) {
         *sample = u16::from_le_bytes([pair[0], pair[1]]);
     }
     let mut packet = [0u8; 1500];
-    let written = match seat.encoder.encode_to_slice(&samples[..], &mut packet) {
+    let written = match encoder.encode_to_slice(&samples[..], &mut packet) {
         Ok(written) => written,
         Err(error) => {
             tracing::debug!(?error, "a frame of voice could not be encoded");
             return;
         }
     };
-    let number = match state.numbers.get_mut(who) {
+    let number = match state.numbers.get_mut(source) {
         Some(next) => {
             let number = *next;
             *next = next.wrapping_add(1);
             number
         }
         None => {
-            state.numbers.insert(who.to_string(), 1);
+            state.numbers.insert(source.clone(), 1);
             0
         }
     };

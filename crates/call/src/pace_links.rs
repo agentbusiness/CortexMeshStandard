@@ -1,9 +1,8 @@
 use std::time::Instant;
 
 use cortex_mesh::live::Connection;
-use serde_json::json;
 
-use super::{HubState, Link, PICTURES_MOST, Paced, SeatOut, line_drop, path_now, tell_pace};
+use super::{HubState, Link, PICTURES_MOST, Paced, ask_every_key, line_drop, path_now, tell_pace};
 
 /// Loss, in percent, from which a path counts as behind.
 const LOSS_BEHIND: u8 = 8;
@@ -57,12 +56,7 @@ pub(super) fn pace_links(state: &mut HubState) {
         _ => 400_000,
     });
     if resumed {
-        for screen in [false, true] {
-            let ask = SeatOut::Text(json!({ "t": "keyframe", "screen": screen }).to_string());
-            for seat in state.seats.values() {
-                let _ = seat.out.try_send(ask.clone());
-            }
-        }
+        ask_every_key(&state.seats);
     }
     if rate != state.pictures {
         state.pictures = rate;
@@ -78,7 +72,9 @@ fn pace_link(link: &mut Link, connection: &Connection, now: Instant, room: &str,
     let Some(path) = path_now(connection) else { return Paced::Same };
     let paced = link.pace.look(path, behind, now);
     match paced {
-        Paced::Stopped => tracing::info!(room, call, node = who, path = %link.path, rtt_ms = path.rtt.as_millis() as u64, "a path in a call is behind: no pictures on it until the voice is on time again"),
+        Paced::Stopped => {
+            tracing::info!(room, call, node = who, path = %link.path, rtt_ms = path.rtt.as_millis() as u64, "a path in a call is behind: no pictures on it until the voice is on time again")
+        }
         Paced::Resumed => tracing::info!(room, call, node = who, path = %link.path, rtt_ms = path.rtt.as_millis() as u64, rate = link.pace.rate(), "pictures go again on a path in a call"),
         Paced::Same | Paced::Moved => {}
     }

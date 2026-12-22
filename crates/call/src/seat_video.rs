@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    HubState, KEY_ASK_FIRST, KeyAsk, LineHandle, LinePut, SCREEN, SenderKey, VIDEO, VideoOut, VideoPacket, ask_client_key, client_video, line_put, new_line, sender_index, video_to_forwarder,
-    write_video,
+    HubState, KEY_ASK_FIRST, KeyAsk, LineHandle, LinePut, SCREEN, SenderKey, Source, VIDEO, VideoOut, VideoPacket, ask_client_key, client_video, line_put, new_line, place_of, sender_index,
+    video_to_forwarder, write_video,
 };
 use bytes::Bytes;
 
@@ -10,7 +10,7 @@ use bytes::Bytes;
 const RAISE_AFTER: Duration = Duration::from_secs(4);
 
 /// One encoded video frame of a client, `[layer][key][timestamp u64 LE][config length u16
-/// LE][config json][frame]`, of its camera or of its shared screen: to the other clients here, and to
+/// LE][config json][frame]`, of its camera, of its shared screen or of its companion: to the other clients here, and to
 /// every other computer in the call on that participant's stream of it. A computer that is behind is
 /// sent fewer temporal layers; one where much waits is sent no picture until the voice is on time
 /// again (`pace_links`). After a base-layer frame that could not be sent, nothing more
@@ -19,10 +19,10 @@ const RAISE_AFTER: Duration = Duration::from_secs(4);
 /// (`line_put`). A camera that
 /// a computer shows on none of its clients large goes to it in its base layer alone, at a fraction
 /// of the frame rate and the bits, once that computer said what it shows large
-/// (`ControlLine::Large`). The computers reached through the forwarder get it from there, sealed
+/// (`ControlLine::Large`). A companion goes whole to everyone, as a shared screen does. The computers reached through the forwarder get it from there, sealed
 /// (`video_to_forwarder`), whole when any of them shows it large.
-pub(super) fn seat_video(state: &mut HubState, who: &str, frame: Bytes, screen: bool) {
-    if frame.len() < 12 || !state.seats.contains_key(who) {
+pub(super) fn seat_video(state: &mut HubState, source: &Source, frame: Bytes, screen: bool) {
+    if frame.len() < 12 || state.seats.get(&source.who).is_none_or(|seat| source.companion && seat.companion.is_none()) {
         return;
     }
     let layer = frame[0];
@@ -35,17 +35,23 @@ pub(super) fn seat_video(state: &mut HubState, who: &str, frame: Bytes, screen: 
     let config = (config_len > 0).then(|| frame.slice(12..12 + config_len));
     let chunk = frame.slice(12 + config_len..);
 
-    if let Some(index) = sender_index(state, SenderKey::Here(who.to_string())) {
+    if let Some(index) = sender_index(state, SenderKey::Here(source.clone())) {
         let message = client_video(if screen { SCREEN } else { VIDEO }, index, key, timestamp, config.as_deref(), &chunk);
         for (other, seat) in &state.seats {
-            if other != who {
+            if *other != source.who {
                 let _ = seat.out.try_send(message.clone());
             }
         }
     }
-    let Some(place) = state.participants.iter().position(|participant| participant == who).and_then(|place| u8::try_from(place).ok()) else { return };
+    let Some(place) = place_of(&state.participants, &state.companions, source) else { return };
     let packet = VideoPacket { index: place, key, layer, timestamp, config, chunk, screen };
-    let stream = if screen { format!("{who}|screen") } else { who.to_string() };
+    let who = source.who.as_str();
+    let stream = match (screen, source.companion) {
+        (true, _) => format!("{who}|screen"),
+        (false, true) => format!("{who}|companion"),
+        (false, false) => who.to_string(),
+    };
+    let whole = screen || source.companion;
     let now = Instant::now();
     for peer in state.peers.values_mut().filter(|peer| !peer.forwarded) {
         // One the forwarder carries has no path of its own: it is reached once its keys came.
@@ -53,7 +59,7 @@ pub(super) fn seat_video(state: &mut HubState, who: &str, frame: Bytes, screen: 
         if peer.link.pace.stopped() {
             continue;
         }
-        let small = !screen && peer.large_wanted.as_ref().is_some_and(|large| !large.contains(who));
+        let small = !whole && peer.large_wanted.as_ref().is_some_and(|large| !large.contains(who));
         let top = if small { 0 } else { u8::MAX };
         let out = peer.videos.entry(stream.clone()).or_insert_with(|| {
             let line = new_line();
@@ -83,7 +89,7 @@ pub(super) fn seat_video(state: &mut HubState, who: &str, frame: Bytes, screen: 
                     out.max_layer = layer - 1;
                 } else {
                     out.broken = true;
-                    ask_client_key(&state.seats, who, screen, &mut out.key_ask, now);
+                    ask_client_key(&state.seats, source, screen, &mut out.key_ask, now);
                 }
             }
             LinePut::Closed => {
@@ -91,6 +97,6 @@ pub(super) fn seat_video(state: &mut HubState, who: &str, frame: Bytes, screen: 
             }
         }
     }
-    let forwarded_small = !screen && state.peers.values().filter(|peer| peer.forwarded).all(|peer| peer.large_wanted.as_ref().is_some_and(|large| !large.contains(who)));
-    video_to_forwarder(state, who, &stream, &packet, forwarded_small);
+    let forwarded_small = !whole && state.peers.values().filter(|peer| peer.forwarded).all(|peer| peer.large_wanted.as_ref().is_some_and(|large| !large.contains(who)));
+    video_to_forwarder(state, source, &stream, &packet, forwarded_small);
 }

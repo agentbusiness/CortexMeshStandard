@@ -5,8 +5,8 @@ use tokio::sync::{Notify, mpsc};
 
 use super::carry::{Carried, CarryLine, PeerWire, Way, carry_line};
 use super::{
-    ControlLine, Event, HubState, PeerState, SenderKey, connect_forwarder, new_link, read_carried, read_control, read_datagrams, read_videos, request_keyframes, send_key, send_senders, sender_index,
-    tell_large, write_carried, write_control,
+    CompanionPlace, ControlLine, Event, HubState, PeerState, SenderKey, Source, checked_companions, connect_forwarder, new_link, read_carried, read_control, read_datagrams, read_videos,
+    request_keyframes, send_key, send_senders, sender_index, tell_large, write_carried, write_control,
 };
 
 /// What waits on its way to one peer's control stream.
@@ -27,7 +27,8 @@ const CONTROL_QUEUE: usize = 64;
 ///
 /// A computer the forwarder carries (`PeerWire::Carried`) never replaces a connection, and any
 /// connection replaces it.
-pub(super) fn peer_up(state: &mut HubState, node: String, hub: String, participants: Vec<String>, decodes: Vec<String>, wire: PeerWire) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn peer_up(state: &mut HubState, node: String, hub: String, participants: Vec<String>, companions: Vec<CompanionPlace>, decodes: Vec<String>, wire: PeerWire) {
     let preferred = match &wire {
         PeerWire::Direct { connection, dialed, .. } => {
             let preferred = if *dialed { state.me.as_str() < node.as_str() } else { node.as_str() < state.me.as_str() };
@@ -81,7 +82,11 @@ pub(super) fn peer_up(state: &mut HubState, node: String, hub: String, participa
         }
     };
     for who in participants.iter().filter(|who| !who.is_empty()) {
-        sender_index(state, SenderKey::There { node: node.clone(), who: who.clone() });
+        sender_index(state, SenderKey::There { node: node.clone(), source: Source { who: who.clone(), companion: false } });
+    }
+    let companions = checked_companions(&participants, companions);
+    for companion in &companions {
+        sender_index(state, SenderKey::There { node: node.clone(), source: Source { who: companion.of.clone(), companion: true } });
     }
     state.peers.insert(
         node.clone(),
@@ -91,6 +96,7 @@ pub(super) fn peer_up(state: &mut HubState, node: String, hub: String, participa
             preferred,
             hub,
             participants: participants.clone(),
+            companions,
             decodes,
             control: lines,
             input_backlog: std::collections::VecDeque::new(),

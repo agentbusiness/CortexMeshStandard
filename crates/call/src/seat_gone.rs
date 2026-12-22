@@ -1,4 +1,4 @@
-use super::{Event, HubState, Standing, seat_released, tell_large};
+use super::{Event, HubState, Standing, our_participants_changed, seat_released, tell_large};
 
 /// The seat `id` of `who` closed. When it was that participant's seat, the seat is gone, and a
 /// participant still in the call here is away until a seat of theirs opens the call again or they
@@ -9,7 +9,11 @@ pub(super) fn seat_gone(state: &mut HubState, id: u64, who: &str) {
         return;
     }
     seat_released(state, who);
-    state.seats.remove(who);
+    // Their companion goes with the seat that sent it.
+    let companion = state.seats.remove(who).is_some_and(|seat| seat.companion.is_some());
+    if companion {
+        our_participants_changed(state);
+    }
     tell_large(state);
     let present = state.present();
     let joined = present.iter().any(|participant| participant.who == who && participant.node == state.me && participant.standing == Standing::In);

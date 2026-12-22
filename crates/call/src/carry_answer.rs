@@ -54,7 +54,7 @@ async fn answer(
     let (mut seal, mut open) = carry_keys(&mesh, &name, node, secret, &key, theirs)?;
     lines.send(carry_line(node, &CarryLine::Opened { to: theirs.to_string(), key, signature })).await.map_err(|_| ended())?;
     let hello = tokio::time::timeout(CARRY_ANSWER, take_carried(&mut open, &mut incoming)).await.map_err(|_| "it did not say hello in time".to_string())??;
-    let Some(ControlLine::Hello { room: their_room, call: their_call, participants, proofs, decodes, hub: their_hub }) = hello else {
+    let Some(ControlLine::Hello { room: their_room, call: their_call, participants, proofs, decodes, hub: their_hub, companions }) = hello else {
         return Err("it did not say hello".to_string());
     };
     if their_room != room || their_call != call || !verify_peer(calls, node, &room, &participants, &proofs).await {
@@ -62,5 +62,5 @@ async fn answer(
         return Err("its participants are not in this call".to_string());
     }
     lines.send(seal_carried(&mut seal, node, &our_hello(calls, hub, call).await?)?).await.map_err(|_| ended())?;
-    Ok(HubCommand::PeerUp { node: node.to_string(), hub: their_hub, participants, decodes, wire: PeerWire::Carried(Box::new(Carried { id, seal, open, incoming, lines })) })
+    Ok(HubCommand::PeerUp { node: node.to_string(), hub: their_hub, participants, companions, decodes, wire: PeerWire::Carried(Box::new(Carried { id, seal, open, incoming, lines })) })
 }

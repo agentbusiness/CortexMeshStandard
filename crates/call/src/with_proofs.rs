@@ -5,7 +5,7 @@ use super::{Calls, ControlLine};
 /// computer checks it as it checked the hello. When they cannot be read the line leaves without
 /// them, and the other computer refuses it if it names anyone.
 pub(super) async fn with_proofs(calls: &Calls, room: &str, line: ControlLine) -> ControlLine {
-    let ControlLine::Participants { participants, decodes, .. } = line else { return line };
+    let ControlLine::Participants { participants, decodes, companions, .. } = line else { return line };
     let proofs = match calls.rooms.proofs(room.to_string()).await {
         Ok(proofs) => proofs,
         Err(error) => {
@@ -13,5 +13,5 @@ pub(super) async fn with_proofs(calls: &Calls, room: &str, line: ControlLine) ->
             Vec::new()
         }
     };
-    ControlLine::Participants { participants, proofs, decodes }
+    ControlLine::Participants { participants, proofs, decodes, companions }
 }

@@ -75,6 +75,15 @@ media here and is the only thing that touches it. It ends when nobody is in the 
   shared screens always go whole. At most eight frames wait per path; a key frame always gets in,
   drops what waits of the old group and ends a write of it under way (`VideoLine`,
   `write_fresh`). A broken group asks the sender for a key frame, 1 s doubling to 8 s.
+- **A companion.** A client may send a second voice and picture beside its own (`companion {on}`):
+  an app's assistant drawn and spoken on one computer, say. Everyone's clients get it as a sender of
+  its own, marked `companion`, with the name of the participant whose client sends it. It is
+  nobody: it is not in `Rooms::present`, in the check or in any event, and the app says what it
+  shows it as. It goes with the seat that sends it, so a client that comes back says `companion`
+  again. It has its own encoder and packet numbers here, a place in the list as a participant has,
+  and it goes whole to every computer, as a shared screen does: the client chooses its size. A build
+  before 3.1.0 reads an empty name at its place and passes it by, and the forwarder needs nothing
+  new for it.
 - **Voice goes first** (`Pace`). A path that is sent more than it carries loses nothing at first:
   the network in between keeps it waiting, and the voice waits behind the pictures. Every path is
   looked at ten times a second for how much longer its round trip is than its own shortest, and for
@@ -84,7 +93,7 @@ media here and is the only thing that touches it. It ends when nobody is in the 
   wait here, they shrink to three fifths. From 250 ms they stop: what is on its way is dropped, and
   they go again from a key frame once the path is below 100 ms. The voice is never stopped.
 - **What the clients send.** The bits the weakest path takes go to every client here as `pressure
-  {level, bitrate}`, for its camera and its shared screen together; the client changes its encoder's
+  {level, bitrate}`, for its camera, its shared screen and its companion together; the client changes its encoder's
   bit rate, and asks for no key frame for it. Computers that are sent to directly cap it too: 1.5
   Mbit/s from four of them, 400 kbit/s from six.
 - **Paths.** Every path's kind, round trip and loss are looked at twice a second. `limit` in `links`
@@ -126,11 +135,13 @@ the same as before the engine moved into the SDK.
 
 **Between computers** (`cortex/live/2`):
 - The first bidirectional stream is the control stream: lines of JSON, each ending in `\n`,
-  tagged by `t`: `hello {room, call, people, proofs, decodes, hub}`, `people {people, proofs,
-  decodes}`, `keyframe {email, screen}`, `control {from, to, action}`, `control_state {from, to,
+  tagged by `t`: `hello {room, call, people, proofs, decodes, hub, companions}`, `people {people, proofs,
+  decodes, companions}`, `keyframe {email, screen, companion}`, `control {from, to, action}`, `control_state {from, to,
   state}`, `input {from, to, event}`, `signal {from, data}`, `key {seal, sign}`, `key_again {}`, `large {people}`.
   `key_again` asks the reading computer to tell its `key` again: the writing computer got media
-  of it through the forwarder that it could not open.
+  of it through the forwarder that it could not open. `companions` is `[{place, email}]`: the places
+  of `people` that are companions, whose names are empty there, and whose each is. One counts only
+  at a place that is nobody's and for a participant that passed the check, one for each.
 - Voice: one datagram `[0x01][place][number u16][opus packet]`.
 - Video: one unidirectional stream per group, headed `[length u16][json {index, config,
   screen}]`, then frames `[length u32][layer][key][timestamp u64][frame]`.
@@ -162,11 +173,12 @@ the same as before the engine moved into the SDK.
 **To and from a client** (`Seat`):
 - Binary from the client: `0x01` and 960 samples; `0x02` (camera) or `0x03` (screen) and
   `[layer][key][timestamp u64][config length u16][config json]` and the frame; `0x04` and one
-  input as JSON.
+  input as JSON; `0x05` and 960 samples, `0x06` and a frame as the camera's (its companion).
 - Text from the client, tagged by `t`: `hello {decodes}`, `state {muted, camera, screen}`,
-  `keyframe {index, screen}`, `large {indexes}`, `control {to, action}`, `control_answer {to,
+  `companion {on}`, `keyframe {index, screen}`, `large {indexes}`, `control {to, action}`, `control_answer {to,
   allow}`, `control_end`, `signal {data}`.
 - Binary to the client: `0x01 [index]` and samples; `0x02` or `0x03 [index][key][timestamp]
   [config length][config]` and the frame.
-- Text to the client: `senders`, `decodable`, `keyframe`, `pressure {level, bitrate}`, `links {links}`,
+- Text to the client: `senders {senders: [{index, email, name, companion}]}`, `decodable`,
+  `keyframe {screen, companion}`, `pressure {level, bitrate}`, `links {links}`,
   `signal`, `control`, `control_request`, `control_area`, `control_unavailable`.

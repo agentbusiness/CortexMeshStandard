@@ -90,8 +90,8 @@ async fn try_dial(calls: &Calls, hub: &HubHandle, call: &str, node: &str) -> Res
     let hello = our_hello(calls, hub, call).await.map_err(Missed::Retry)?;
     write_line(&mut send, &hello).await.map_err(Missed::Retry)?;
     let mut pending = Vec::new();
-    let (their_room, their_call, participants, proofs, decodes, their_hub) = match read_line(&mut recv, &mut pending).await {
-        Ok(Some(ControlLine::Hello { room, call, participants, proofs, decodes, hub })) => (room, call, participants, proofs, decodes, hub),
+    let (their_room, their_call, participants, companions, proofs, decodes, their_hub) = match read_line(&mut recv, &mut pending).await {
+        Ok(Some(ControlLine::Hello { room, call, participants, proofs, decodes, hub, companions })) => (room, call, participants, companions, proofs, decodes, hub),
         answer => {
             // Closed before its hello: `serve_live` says why with the close code.
             if let Some(ConnectionError::ApplicationClosed(close)) = connection.close_reason()
@@ -108,7 +108,14 @@ async fn try_dial(calls: &Calls, hub: &HubHandle, call: &str, node: &str) -> Res
         return Err(Missed::Retry("the other computer's participants are not in this call".to_string()));
     }
     hub.commands
-        .send(HubCommand::PeerUp { node: node.to_string(), hub: their_hub, participants, decodes, wire: PeerWire::Direct { connection, control: send, control_in: recv, pending, dialed: true } })
+        .send(HubCommand::PeerUp {
+            node: node.to_string(),
+            hub: their_hub,
+            participants,
+            companions,
+            decodes,
+            wire: PeerWire::Direct { connection, control: send, control_in: recv, pending, dialed: true },
+        })
         .await
         .map_err(|_| Missed::Retry("the call ended here".to_string()))
 }

@@ -1,9 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-
-use super::{FORWARD_FROM, ForwardLine, HubState, ROUTE_SETTLE, SeatOut};
+use super::{FORWARD_FROM, ForwardLine, HubState, ROUTE_SETTLE, ask_every_key};
 
 /// Decides, for every other computer, whether this computer's voice and video reach it directly
 /// or through the forwarder, and tells the forwarder who its media is for.
@@ -18,12 +16,7 @@ pub(super) fn route_peers(state: &mut HubState) {
     let now = Instant::now();
     if state.route_changed {
         state.route_changed = false;
-        for screen in [false, true] {
-            let ask = SeatOut::Text(json!({ "t": "keyframe", "screen": screen }).to_string());
-            for seat in state.seats.values() {
-                let _ = seat.out.try_send(ask.clone());
-            }
-        }
+        ask_every_key(&state.seats);
     }
     let crowded = state.peers.len() >= FORWARD_FROM;
     let computers = state.peers.len() + 1;

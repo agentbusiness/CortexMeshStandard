@@ -28,6 +28,8 @@
 //!   pictures. A peer that cannot take everything is sent fewer temporal layers, and the client
 //!   is asked for less when even the base layer does not get through. A shared screen is a second
 //!   video of the same participant, passed on the same way.
+//! - **Companions.** A client may send a second voice and picture beside its own, shown as a
+//!   sender of its own that is that participant's ([`companion`]).
 //! - **Control.** A participant may ask to use a sharer's pointer and keys; the sharer's computer
 //!   keeps the grant and posts the input ([`control`]). Requests, answers and input travel on the
 //!   control stream between computers.
@@ -52,6 +54,8 @@ mod rooms;
 mod wire;
 
 mod ask_client_key;
+mod ask_every_key;
+mod ask_key;
 mod carry;
 mod carry_answer;
 mod carry_ended;
@@ -65,6 +69,7 @@ mod carry_unreachable;
 mod client_audio;
 mod client_video;
 mod close_hub;
+mod companion;
 mod connect_forwarder;
 mod connect_peers;
 mod control_asked;
@@ -91,10 +96,10 @@ mod new_link;
 mod new_sealer;
 mod open_hub;
 mod open_media;
-mod pace;
-mod pace_links;
 mod our_hello;
 mod our_participants_changed;
+mod pace;
+mod pace_links;
 mod peer_absent;
 mod peer_audio;
 mod peer_control;
@@ -132,6 +137,7 @@ mod seal_carried;
 mod seal_media;
 mod seat;
 mod seat_audio;
+mod seat_companion;
 mod seat_control;
 mod seat_control_answer;
 mod seat_control_end;
@@ -183,6 +189,8 @@ pub use seat::Seat;
 pub use wire::{AUDIO, ForwardLine, ForwardMember, KEY_ASK_FIRST, KEY_ASK_LONGEST, SCREEN, SIGNATURE_BYTES, VIDEO, forward_alpn};
 
 use ask_client_key::ask_client_key;
+use ask_every_key::ask_every_key;
+use ask_key::ask_key;
 use carry::{Carry, PeerWire, Reach, Way};
 use carry_answer::carry_answer;
 use carry_ended::carry_ended;
@@ -196,6 +204,7 @@ use carry_unreachable::carry_unreachable;
 use client_audio::client_audio;
 use client_video::client_video;
 use close_hub::close_hub;
+use companion::{CompanionPlace, Source, checked_companions, place_of, source_at};
 use connect_forwarder::connect_forwarder;
 use connect_peers::connect_peers;
 use control_asked::control_asked;
@@ -221,9 +230,9 @@ use new_link::new_link;
 use new_sealer::new_sealer;
 use open_hub::open_hub;
 use open_media::open_media;
-use pace_links::pace_links;
 use our_hello::our_hello;
 use our_participants_changed::our_participants_changed;
+use pace_links::pace_links;
 use peer_absent::peer_absent;
 use peer_audio::peer_audio;
 use peer_control::peer_control;
@@ -260,6 +269,7 @@ use run_hub::run_hub;
 use seal_carried::seal_carried;
 use seal_media::seal_media;
 use seat_audio::seat_audio;
+use seat_companion::seat_companion;
 use seat_control::seat_control;
 use seat_control_answer::seat_control_answer;
 use seat_control_end::seat_control_end;
@@ -362,6 +372,10 @@ const HUB_QUEUE: usize = 1024;
 pub const SEAT_QUEUE: usize = 512;
 /// The input of a participant in control, as JSON (`control::InputEvent`), from a client.
 const INPUT: u8 = 0x04;
+/// 20 ms of the voice of a client's companion, and one frame of its picture, from the client; laid
+/// out as its own.
+const COMPANION_AUDIO: u8 = 0x05;
+const COMPANION_VIDEO: u8 = 0x06;
 /// How often a computer whose screen someone controls looks at its own mouse and keys and at
 /// where the shared area is now.
 const CONTROL_WATCH: std::time::Duration = std::time::Duration::from_millis(100);
@@ -449,6 +463,10 @@ enum ControlLine {
         /// turn, as the old one belongs to a hub that is gone. Empty from a build before it.
         #[serde(default)]
         hub: String,
+        /// The companions its clients send, each at a place whose name is empty. A build before
+        /// them says none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        companions: Vec<CompanionPlace>,
     },
     /// The writing computer wants the reading one to hand a call's media on
     /// ([`ForwardLine::Join`], the first line of the forwarder's own wire): everything after it is
@@ -465,13 +483,19 @@ enum ControlLine {
         proofs: Vec<Value>,
         #[serde(default)]
         decodes: Vec<String>,
+        /// As the hello's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        companions: Vec<CompanionPlace>,
     },
-    /// Send a keyframe of this participant's video, or of their shared screen.
+    /// Send a keyframe of this participant's video, or of their shared screen, or of their
+    /// companion.
     Keyframe {
         #[serde(rename = "email")]
         who: String,
         #[serde(default)]
         screen: bool,
+        #[serde(default)]
+        companion: bool,
     },
     /// `from` asks to control `to`'s shared screen, or hands control back.
     Control { from: String, to: String, action: ControlAction },
@@ -579,12 +603,17 @@ enum HubCommand {
         camera: bool,
         screen: Option<Share>,
     },
-    SeatAudio {
+    /// The client of `who` begins or ends to send a companion.
+    SeatCompanion {
         who: String,
+        on: bool,
+    },
+    SeatAudio {
+        source: Source,
         pcm: Bytes,
     },
     SeatVideo {
-        who: String,
+        source: Source,
         frame: Bytes,
         screen: bool,
     },
@@ -630,6 +659,7 @@ enum HubCommand {
         node: String,
         hub: String,
         participants: Vec<String>,
+        companions: Vec<CompanionPlace>,
         decodes: Vec<String>,
         wire: PeerWire,
     },
@@ -654,11 +684,12 @@ enum HubCommand {
         node: String,
         generation: u64,
         participants: Vec<String>,
+        companions: Vec<CompanionPlace>,
         decodes: Vec<String>,
     },
     PeerKeyframe {
         node: String,
-        who: String,
+        source: Source,
         screen: bool,
     },
     PeerControl {
@@ -756,6 +787,7 @@ struct HubShared {
     id: String,
     room: String,
     participants: Mutex<Vec<String>>,
+    companions: Mutex<Vec<CompanionPlace>>,
     decodes: Mutex<Vec<String>>,
     /// The other computers the forwarder lists in the call now; empty while it is not connected.
     listed: Mutex<BTreeSet<String>>,
@@ -775,6 +807,8 @@ struct SeatState {
     out: mpsc::Sender<SeatOut>,
     decodes: Vec<String>,
     encoder: opusic_c::Encoder,
+    /// The voice of the companion the client sends, while it sends one.
+    companion: Option<opusic_c::Encoder>,
 }
 
 /// When a client was last asked for a key frame because a group broke on one path, and how long
@@ -877,14 +911,16 @@ struct PeerState {
     hub: String,
     /// Its participants by their place in its list; an empty name keeps a place.
     participants: Vec<String>,
+    /// The companions of its participants, by theirs.
+    companions: Vec<CompanionPlace>,
     decodes: Vec<String>,
     control: mpsc::Sender<ControlLine>,
     /// Input of participants here in control of a screen there, held back in order while
     /// `control` was full.
     input_backlog: VecDeque<ControlLine>,
-    /// By participant.
-    voices: HashMap<String, Voice>,
-    /// By the participant's place: the last packet number heard.
+    /// By sender.
+    voices: HashMap<Source, Voice>,
+    /// By the sender's place: the last packet number heard.
     heard: HashMap<u8, u16>,
     /// By this computer's participant.
     videos: HashMap<String, VideoOut>,
@@ -908,8 +944,8 @@ struct PeerState {
 /// Who a seat index stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SenderKey {
-    Here(String),
-    There { node: String, who: String },
+    Here(Source),
+    There { node: String, source: Source },
 }
 
 /// Everything a hub owns.
@@ -925,11 +961,13 @@ struct HubState {
     /// How seats show each participant, by the app's key for them.
     names: BTreeMap<String, Shown>,
     seats: BTreeMap<String, SeatState>,
-    /// By participant: the number of their next voice packet. Kept across their seats, so a
+    /// By sender: the number of their next voice packet. Kept across their seats, so a
     /// seat that opens again goes on counting where the last one stopped.
-    numbers: HashMap<String, u16>,
+    numbers: HashMap<Source, u16>,
     /// This computer's participants in the call by their place; an empty name keeps a place.
     participants: Vec<String>,
+    /// The companions the clients here send, by theirs.
+    companions: Vec<CompanionPlace>,
     peers: BTreeMap<String, PeerState>,
     /// The seat index of each sender; a `None` keeps a place.
     senders: Vec<Option<SenderKey>>,

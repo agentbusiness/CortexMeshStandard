@@ -13,7 +13,7 @@ pub(super) fn seat_joined(state: &mut HubState, id: u64, who: String, out: mpsc:
             return;
         }
     };
-    state.seats.insert(who.clone(), SeatState { id, out, decodes: Vec::new(), encoder });
+    state.seats.insert(who.clone(), SeatState { id, out, decodes: Vec::new(), encoder, companion: None });
     if state.present().iter().any(|participant| participant.who == who && participant.node == state.me && participant.standing == Standing::Away) {
         state.happened(Event::Back { who: &who });
     }

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use super::{ForwardOut, ForwardPacket, HubState, KEY_ASK_FIRST, KeyAsk, LineHandle, LinePut, SCREEN, VIDEO, VideoPacket, ask_client_key, line_put, new_line, seal_media, write_forward_video};
+use super::{ForwardOut, ForwardPacket, HubState, KEY_ASK_FIRST, KeyAsk, LineHandle, LinePut, SCREEN, Source, VIDEO, VideoPacket, ask_client_key, line_put, new_line, seal_media, write_forward_video};
 use bytes::{BufMut, BytesMut};
 
 /// How long the forwarder must take every frame before it is sent one more temporal layer.
@@ -10,10 +10,10 @@ const RAISE_AFTER: Duration = Duration::from_secs(4);
 /// participant's stream to it: sealed and signed as `[length u32 BE][layer][key][counter u64
 /// BE][sealed][signature]`, where what is sealed is `[timestamp u64 BE][config length u16
 /// BE][config][frame]`. While much waits on the way to the forwarder no picture is sent (`pace_links`); after a base-layer frame that could not be sent, nothing
-/// more of that group, and the client of `who` is asked for a key frame (`ask_client_key`), which
+/// more of that group, and the client that sends it is asked for a key frame (`ask_client_key`), which
 /// always goes in ahead of what is left of the old group (`line_put`). `small`: no computer
 /// reached through the forwarder shows this camera large, so its base layer alone goes.
-pub(super) fn video_to_forwarder(state: &mut HubState, who: &str, stream: &str, packet: &VideoPacket, small: bool) {
+pub(super) fn video_to_forwarder(state: &mut HubState, source: &Source, stream: &str, packet: &VideoPacket, small: bool) {
     let Some(forward) = state.forward.as_mut().filter(|forward| !forward.to.is_empty()) else { return };
     if forward.link.pace.stopped() {
         return;
@@ -65,7 +65,7 @@ pub(super) fn video_to_forwarder(state: &mut HubState, who: &str, stream: &str, 
                 out.max_layer = packet.layer - 1;
             } else {
                 out.broken = true;
-                ask_client_key(&state.seats, who, packet.screen, &mut out.key_ask, now);
+                ask_client_key(&state.seats, source, packet.screen, &mut out.key_ask, now);
             }
         }
         LinePut::Closed => {

@@ -1,4 +1,4 @@
-use super::{Calls, ControlLine, HubCommand, verify_peer};
+use super::{Calls, ControlLine, HubCommand, Source, verify_peer};
 
 /// What the hub is told of one control line of the computer `node`; `None` for a line that says
 /// nothing after the hello.
@@ -12,14 +12,14 @@ use super::{Calls, ControlLine, HubCommand, verify_peer};
 pub(super) async fn peer_line(calls: &Calls, room: &str, node: &str, generation: u64, line: ControlLine) -> Result<Option<HubCommand>, ()> {
     let node = node.to_string();
     Ok(Some(match line {
-        ControlLine::Participants { participants, proofs, decodes } => {
+        ControlLine::Participants { participants, proofs, decodes, companions } => {
             let names_someone = participants.iter().any(|who| !who.is_empty());
             if names_someone && !verify_peer(calls, &node, room, &participants, &proofs).await {
                 return Err(());
             }
-            HubCommand::PeerPeople { node, generation, participants, decodes }
+            HubCommand::PeerPeople { node, generation, participants, companions, decodes }
         }
-        ControlLine::Keyframe { who, screen } => HubCommand::PeerKeyframe { node, who, screen },
+        ControlLine::Keyframe { who, screen, companion } => HubCommand::PeerKeyframe { node, source: Source { who, companion }, screen },
         ControlLine::Key { seal, sign } => HubCommand::PeerKey { node, generation, seal, sign },
         ControlLine::KeyAgain => HubCommand::PeerKeyAgain { node, generation },
         ControlLine::Large { participants } => HubCommand::PeerLarge { node, generation, participants },

@@ -20,6 +20,7 @@ pub(super) fn open_hub(calls: &Arc<Calls>, room: &str, call: &str) {
         id: uuid::Uuid::new_v4().to_string(),
         room: room.to_string(),
         participants: Mutex::new(Vec::new()),
+        companions: Mutex::new(Vec::new()),
         decodes: Mutex::new(Vec::new()),
         listed: Mutex::new(BTreeSet::new()),
     });
@@ -37,6 +38,7 @@ pub(super) fn open_hub(calls: &Arc<Calls>, room: &str, call: &str) {
         seats: BTreeMap::new(),
         numbers: HashMap::new(),
         participants: Vec::new(),
+        companions: Vec::new(),
         peers: BTreeMap::new(),
         senders: Vec::new(),
         dialing: BTreeSet::new(),

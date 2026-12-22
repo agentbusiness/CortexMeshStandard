@@ -15,8 +15,8 @@ pub(super) async fn serve_live(calls: Arc<Calls>, node: String, connection: Conn
     let Ok((mut send, mut recv)) = connection.accept_bi().await else { return };
     let mut pending = Vec::new();
     let short = node[..node.len().min(10)].to_string();
-    let (room, call, participants, proofs, decodes, their_hub) = match read_line(&mut recv, &mut pending).await {
-        Ok(Some(ControlLine::Hello { room, call, participants, proofs, decodes, hub })) => (room, call, participants, proofs, decodes, hub),
+    let (room, call, participants, companions, proofs, decodes, their_hub) = match read_line(&mut recv, &mut pending).await {
+        Ok(Some(ControlLine::Hello { room, call, participants, proofs, decodes, hub, companions })) => (room, call, participants, companions, proofs, decodes, hub),
         Ok(Some(ControlLine::Join { room })) => return calls.rooms.forward(Joined { room, connection, send, recv, pending }),
         _ => {
             tracing::info!(node = %short, "a computer opened a call's media connection and did not say hello");
@@ -44,5 +44,8 @@ pub(super) async fn serve_live(calls: Arc<Calls>, node: String, connection: Conn
     if write_line(&mut send, &hello).await.is_err() {
         return;
     }
-    let _ = hub.commands.send(HubCommand::PeerUp { node, hub: their_hub, participants, decodes, wire: PeerWire::Direct { connection, control: send, control_in: recv, pending, dialed: false } }).await;
+    let _ = hub
+        .commands
+        .send(HubCommand::PeerUp { node, hub: their_hub, participants, companions, decodes, wire: PeerWire::Direct { connection, control: send, control_in: recv, pending, dialed: false } })
+        .await;
 }

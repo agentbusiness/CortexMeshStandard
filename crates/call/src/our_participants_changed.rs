@@ -2,10 +2,11 @@ use std::collections::BTreeSet;
 
 use cortex_mesh::service::lock;
 
-use super::{ControlLine, HubState, SenderKey, Standing, seat_released, send_senders, sender_index, tell_large};
+use super::{CompanionPlace, ControlLine, HubState, SenderKey, Source, Standing, seat_released, send_senders, sender_index, tell_large};
 
-/// Reads who is in the call on this computer and what its clients can decode, and when either
-/// moved: every place keeps its participant (one who left leaves an empty place), the clients of
+/// Reads who is in the call on this computer, which companions its clients send and what they can
+/// decode, and when any of it moved: every place keeps its participant or companion (one that left
+/// leaves an empty place), the clients of
 /// participants no longer in it here lose their seat, the other computers are told, and the
 /// clients get the senders again.
 pub(super) fn our_participants_changed(state: &mut HubState) {
@@ -16,13 +17,22 @@ pub(super) fn our_participants_changed(state: &mut HubState) {
             place.clear();
         }
     }
+    let sends_companion = |who: &String| here.contains(who) && state.seats.get(who).is_some_and(|seat| seat.companion.is_some());
+    let mut companions = state.companions.clone();
+    companions.retain(|companion| sends_companion(&companion.of));
     for who in &here {
         if participants.contains(who) {
             continue;
         }
-        match participants.iter_mut().find(|place| place.is_empty()) {
-            Some(place) => *place = who.clone(),
-            None => participants.push(who.clone()),
+        let place = free_place(&participants, &companions);
+        if place >= participants.len() {
+            participants.resize(place + 1, String::new());
+        }
+        participants[place] = who.clone();
+    }
+    for who in state.seats.keys().filter(|who| sends_companion(who)) {
+        if !companions.iter().any(|companion| companion.of == *who) {
+            companions.push(CompanionPlace { place: free_place(&participants, &companions), of: who.clone() });
         }
     }
     while participants.last().is_some_and(String::is_empty) {
@@ -42,22 +52,36 @@ pub(super) fn our_participants_changed(state: &mut HubState) {
         });
     }
     let decodes = decodes.unwrap_or_default();
-    let moved = participants != state.participants || decodes != *lock(&state.shared.decodes);
+    let moved = participants != state.participants || companions != state.companions || decodes != *lock(&state.shared.decodes);
     if !moved {
         return;
     }
     state.participants = participants.clone();
     *lock(&state.shared.participants) = participants.clone();
+    state.companions = companions.clone();
+    *lock(&state.shared.companions) = companions.clone();
     *lock(&state.shared.decodes) = decodes.clone();
     for who in participants.iter().filter(|who| !who.is_empty()) {
-        sender_index(state, SenderKey::Here(who.clone()));
+        sender_index(state, SenderKey::Here(Source { who: who.clone(), companion: false }));
+    }
+    for companion in &companions {
+        sender_index(state, SenderKey::Here(Source { who: companion.of.clone(), companion: true }));
     }
     for peer in state.peers.values() {
         // The statements are read when the line is written (`write_control`).
-        if peer.control.try_send(ControlLine::Participants { participants: participants.clone(), proofs: Vec::new(), decodes: decodes.clone() }).is_err() {
+        if peer.control.try_send(ControlLine::Participants { participants: participants.clone(), proofs: Vec::new(), decodes: decodes.clone(), companions: companions.clone() }).is_err() {
             // Without it that computer goes on reading voice and video by the old places.
             tracing::warn!(room = %state.room, call = %state.call, "a computer in a call could not be told who is in it here: its control stream is full or closed");
         }
     }
     send_senders(state);
+}
+
+/// The first place that is nobody's: no participant's and no companion's.
+fn free_place(participants: &[String], companions: &[CompanionPlace]) -> usize {
+    let mut place = 0;
+    while participants.get(place).is_some_and(|who| !who.is_empty()) || companions.iter().any(|companion| companion.place == place) {
+        place += 1;
+    }
+    place
 }

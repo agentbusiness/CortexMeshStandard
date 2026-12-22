@@ -1,15 +1,17 @@
 use cortex_mesh::service::lock;
 use serde_json::json;
 
-use super::{HubState, SeatOut, SenderKey};
+use super::{CompanionPlace, HubState, SeatOut, SenderKey, Source};
 
 /// Every client in the call here hears who each index stands for and which codecs every computer
 /// in the call can decode. A sender no longer in the call gives up its place first.
 pub(super) fn send_senders(state: &mut HubState) {
-    let here: Vec<&String> = state.participants.iter().filter(|who| !who.is_empty()).collect();
+    let sends = |participants: &[String], companions: &[CompanionPlace], source: &Source| {
+        if source.companion { companions.iter().any(|companion| companion.of == source.who) } else { participants.contains(&source.who) }
+    };
     let wanted = |key: &SenderKey| match key {
-        SenderKey::Here(who) => here.contains(&who),
-        SenderKey::There { node, who } => state.peers.get(node).is_some_and(|peer| peer.participants.contains(who)),
+        SenderKey::Here(source) => sends(&state.participants, &state.companions, source),
+        SenderKey::There { node, source } => state.peers.get(node).is_some_and(|peer| sends(&peer.participants, &peer.companions, source)),
     };
     let gone: Vec<usize> = state.senders.iter().enumerate().filter(|(_, sender)| sender.as_ref().is_some_and(|key| !wanted(key))).map(|(index, _)| index).collect();
     for index in gone {
@@ -20,14 +22,14 @@ pub(super) fn send_senders(state: &mut HubState) {
         .iter()
         .enumerate()
         .filter_map(|(index, sender)| {
-            let who = match sender.as_ref()? {
-                SenderKey::Here(who) | SenderKey::There { who, .. } => who,
-            };
+            let (SenderKey::Here(source) | SenderKey::There { source, .. }) = sender.as_ref()?;
+            let who = &source.who;
             let known = state.names.get(who);
             Some(json!({
                 "index": index,
                 "email": known.map_or_else(|| who.clone(), |participant| participant.id.clone()),
                 "name": known.map_or_else(|| who.clone(), |participant| participant.name.clone()),
+                "companion": source.companion,
             }))
         })
         .collect();
