@@ -4,7 +4,8 @@
 //! them, and an app's memory contract re-exports them. Settings are [`super::records::methods`].
 
 pub mod methods {
-    /// Nodes and edges written at a moment (`{nodes, edges, layer, at_ms}`).
+    /// Nodes and edges written at a moment (`{nodes, edges, layer, at_ms}`). A node or edge put
+    /// again takes the properties the put names and keeps every other one it has.
     pub const GRAPH_PUT: &str = "memory.graph.put";
     /// Nodes retired with a reason (`{refs, reason, at_ms?}`); nothing is deleted.
     pub const GRAPH_RETIRE: &str = "memory.graph.retire";

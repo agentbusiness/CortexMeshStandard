@@ -7,6 +7,12 @@ each with a verb (`read`, `list`, `get`, `edit`, `run`) and an audience (`apps` 
 - A member's call is taken when its method is declared and its verb is allowed for where the
   member is: `read` from anywhere; `edit` and `run` only from an app on this computer, or on a
   scope the person shared with that member explicitly, by its role there.
+- A scope is the one thing a call is about, named by a param of `service::SCOPE_PARAMS`:
+  `preview_id` (`preview:<id>`), `mockup_id` (`board:`), `pictures_id` (`pictures:`), `render_id`
+  (`render:`), `document_id` (`document:`), `part_id` (`part:`), `session_id` (`session:`); the
+  first found counts. Shares and guest links name scopes; a guest's page is read with the scope's
+  param and `path` from the method ending `.page.read` that its link names. A guest's calls carry
+  `caller {app: guest, node: guest:<link key, 12 characters>, name: the link's name or Guest}`.
 - The mesh stamps who asked into the params as `caller`.
 - `cortex-service-kit` is the caller's side: find the provider, `run` or `read`, and the text a
   model reads from the answer.

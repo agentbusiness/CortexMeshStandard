@@ -7,7 +7,8 @@
 //! - **The membership as a graph**, built from the log: `(:Member {key: node id, name*, added_ms,
 //!   added_by, software})-[:IN]->(:Mesh {key: hash of the first entry, founder, founded_ms})
 //!   -[:ON]->(:Machine)`, in the WORKSPACE layer. A revoked member is retired (`revoked`); a mesh
-//!   this node is no longer in is retired (`left`), with its members.
+//!   this node is no longer in is retired (`left`), with its members. The mesh writes only these
+//!   properties: one an app keeps on a `Member` of its own stays when the graph is built again.
 //! - **The person's choices**: `memory.settings` (global scope) `mesh.name` (string),
 //!   `mesh.lend` (boolean) and `mesh.refused` (the node ids of the members switched off: every
 //!   other member may work here).
@@ -31,7 +32,7 @@
 //!       -[:TO]->(:Member)            a share to one member
 //!       -[:TO]->(:Mesh)              a share to every member of the network
 //!       -[:ON]->(:Machine)
-//!   (:GuestLink {key: sha256 of the token, scope, role, until_ms, revoked, created_ms, page})
+//!   (:GuestLink {key: sha256 of the token, scope, role, until_ms, revoked, created_ms, page, name})
 //!       -[:ON]->(:Machine)           the token itself is never kept: the link is copied once
 //!   (:Forward {key, member, preview_id, side, path, opened_ms, closed_ms, bytes})
 //!       -[:WITH]->(:Member)          one forward of a running app: `side` opened (this computer
@@ -283,8 +284,8 @@ pub const FORWARDS_DAYS: u32 = 90;
 pub struct Sharing {
     /// `(key, scope, role, member, granted_ms)`.
     pub shares: Vec<(String, String, String, String, u64)>,
-    /// `(key, scope, role, until_ms, created_ms, page)`.
-    pub guests: Vec<(String, String, String, u64, u64, String)>,
+    /// `(key, scope, role, until_ms, created_ms, page, name)`.
+    pub guests: Vec<(String, String, String, u64, u64, String, String)>,
     /// `(site, gateway, mode, port)`.
     pub sites: Vec<(String, String, String, u16)>,
 }
@@ -300,9 +301,9 @@ pub async fn load_sharing(call: &Ctx) -> Result<Sharing, RpcError> {
     for row in rows(shares) {
         sharing.shares.push((text(&row, 0), text(&row, 1), text(&row, 2), text(&row, 3), number(&row, 4)));
     }
-    let guests = call_patiently(call, methods::GRAPH_QUERY, query("MATCH (g:GuestLink) WHERE g.ended_ms IS NULL RETURN g.key, g.scope, g.role, g.until_ms, g.created_ms, g.page")).await?;
+    let guests = call_patiently(call, methods::GRAPH_QUERY, query("MATCH (g:GuestLink) WHERE g.ended_ms IS NULL RETURN g.key, g.scope, g.role, g.until_ms, g.created_ms, g.page, g.name")).await?;
     for row in rows(guests) {
-        sharing.guests.push((text(&row, 0), text(&row, 1), text(&row, 2), number(&row, 3), number(&row, 4), text(&row, 5)));
+        sharing.guests.push((text(&row, 0), text(&row, 1), text(&row, 2), number(&row, 3), number(&row, 4), text(&row, 5), text(&row, 6)));
     }
     let sites = call_patiently(call, methods::GRAPH_QUERY, query("MATCH (s:Site) WHERE s.ended_ms IS NULL RETURN s.key, s.gateway, s.mode, s.port")).await?;
     for row in rows(sites) {

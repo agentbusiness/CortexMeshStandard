@@ -429,12 +429,13 @@ async fn serve_stream(mesh: Arc<Mesh>, node: String, mut send: SendStream, mut r
             write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
         }
         "mesh.file.put" => {
-            // A file for a lent job: taken while this computer lends.
-            if !mesh.lends() {
-                let message = answer(Err(RpcError::new(codes::CONTRACT_VIOLATION, "this computer lends nothing now")));
+            // A file for a lent job or for the person here: taken while this computer lends, and
+            // from a member of this network that may work here at any time.
+            if !mesh.lends() && (mesh.local_only(&node) || !mesh.may_work(&node)) {
+                let message = answer(Err(RpcError::new(codes::CONTRACT_VIOLATION, "this computer takes no files from you now")));
                 write_message(&mut send, &message).await.map_err(|e| e.to_string())?;
             } else {
-                crate::files::receive(&mesh.home, &params, &mut send, &mut recv).await?;
+                crate::files::receive(&mesh, &node, &params, &mut send, &mut recv).await?;
             }
         }
         "mesh.image.have" | "mesh.image.load" => {

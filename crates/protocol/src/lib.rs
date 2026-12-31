@@ -16,7 +16,7 @@ pub mod version;
 
 pub use conn::{BoxFuture, CallStream, Connection, Handler, IncomingRequest, ItemSink, NoHandler, Responder};
 pub use envelope::{Message, RpcError, codes, parse_params, to_value};
-pub use plugin::{Call, Ctx, Plugin, PluginEnv, run_plugin};
+pub use plugin::{Call, Ctx, Plugin, PluginEnv, run_plugin, run_plugin_with};
 
 /// Protocol version spoken by this crate.
 pub const PROTOCOL_VERSION: &str = "CPP/1";

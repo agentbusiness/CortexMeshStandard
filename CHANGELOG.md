@@ -1,5 +1,61 @@
 # Changelog
 
+## 3.2.0
+
+- **Several plugins in one process** (`cortex-protocol`; `docs/protocol.md`): `run_plugin_with(hello,
+  plugin, env, stream)` serves a plugin on a stream its caller made, with the `PluginEnv` its caller
+  gives; nothing is read from the process's environment. `run_plugin` reads the environment,
+  connects and calls it.
+- **The frame's token in the plugin's environment** (`PluginEnv::frame_token`; `docs/protocol.md`):
+  the token of a frame that lets its mesh connect as a client (a member's model or window).
+  `PluginEnv::from_env` reads it from `CORTEX_FRAME_TOKEN`; a process that runs several plugins
+  gives it to its mesh's `PluginEnv`, so it is in no variable of the process. The mesh plugin reads
+  it there only. `PluginEnv`'s `Debug` never prints it.
+- **The app's own secret store** (`cortex_mesh::identity::use_store`, `SecretStore`;
+  `docs/discovery.md`): an app gives the mesh its store before the mesh starts, and the node key,
+  the machine key and the shared log's guard are kept there, on any system, never in a file; a key
+  an older version left in a file is moved in once and the file deleted. On iOS and Android the
+  system has no store the SDK reaches: there the app gives one (without it the mesh has no key),
+  where before the key went to `<home>/mesh/node.key`.
+- **More things to share** (`service::SCOPE_PARAMS`; `docs/services.md`): `pictures_id`
+  (`pictures:`), `render_id` (`render:`), `document_id` (`document:`), `part_id` (`part:`) and
+  `session_id` (`session:`) name a scope as `preview_id` and `mockup_id` do, so shares and guest
+  links reach them. A scope nobody shared keeps the rules from before.
+- **A guest link may have a name** (`GuestInviteParams::name`, at most 80 characters): kept with the
+  link (`GuestLink.name`), listed in `GuestInfo::name`, and carried by the guest's calls as
+  `caller.name` (`Guest` when the link has none; `caller.node` is `guest:<link key, 12 characters>`).
+- **Files for the person** (`cortex-mesh`; `docs/app.md`, *Files a member sends*): `mesh.file.send`
+  takes `to_person`; such a file lands in the member's `mesh/received/` and the member publishes
+  `mesh.file.received {member, member_name, name, path, bytes}`. Every file keeps its own name
+  (`<sha256>/<name>`), and a member takes files from the members that may work on it also while it
+  lends nothing.
+- **An app's own part of its mesh plugin** (`cortex_mesh::frame::main_with`, `Extra`): methods of the
+  `mesh` category it answers itself, the mesh's events it is told of, and the methods of its own a
+  member may call on this computer as its window would (`Host::serves_members`, exact names, beside
+  the person's `serve_members` prefixes). `frame::serve_with(config, plugin, amend, extra, env,
+  stream)` runs that plugin as a task of a process that runs several, on `run_plugin_with`.
+- **A model call's price** (`model::Usage::cost_usd`): what the call cost when the provider reports
+  it per call.
+- **Waking a phone** (`cortex-push`, new; `docs/relay.md`, *The push sender*): a phone seals its
+  push token to the push sender's key and hands it to its computers, which may then ask the sender
+  to wake it with a push that carries no content. The sender is the program `cortex-push-sender`
+  (feature `sender`), the one part of the SDK that calls a cloud service (Apple's and Google's push
+  services); every key it holds is a secret it is given (`PUSH_SEAL_KEY_FILE` among them), which it
+  only reads. A phone links the seal alone.
+- **No write sandbox off a computer** (`cortex-sandbox-kit`): on a system that is neither macOS nor
+  Linux (iOS, Android) a `Policy` has no `sandbox-exec`, so `sandbox()` and `compose()` are `None`
+  and `unavailable()` says why; it no longer looks for `/usr/bin/sandbox-exec` there.
+- **On the wire**, additive: `to_person` in `mesh.file.send` and `mesh.file.put`, the event
+  `mesh.file.received`, `cost_usd` in `Usage`, the new scope params, `name` in a guest link's
+  invitation and listing. A member on 3.1.0 refuses a
+  file while it lends nothing, keeps a person's file in its inbox for a day and tells nothing;
+  everything else is as it was.
+- What an app must do: a `Usage { … }` written out field by field adds `cost_usd` (`None` when the
+  engine knows no price), and a `PluginEnv { … }` adds `frame_token` (`Some` for the mesh of a
+  process that runs several plugins, else `None`). A caller of `Mesh::file_send` passes
+  `to_person`. A file a member sent is `<inbox>/<sha256>/<name>` now, not `<inbox>/<sha256>.<ext>`.
+  An app on iOS or Android calls `identity::use_store` before its mesh starts.
+
 ## 3.1.0
 
 - **A client can send a companion into a call** (`cortex-call`; `docs/calls.md`, *A companion*): a

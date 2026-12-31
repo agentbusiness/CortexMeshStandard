@@ -8,6 +8,12 @@
 //! A Secret Service that is locked or does not answer is an error when no file holds the key: a
 //! new key would be another node.
 //!
+//! An app may give the mesh a secret store of its own ([`use_store`]) before the mesh starts: then
+//! every key and secret here is kept there, on any system, moved there from an old file the same
+//! way, and none is ever written to a file. On iOS and Android the system has no store this SDK
+//! reaches, so there the app gives one (its Keychain, the Android Keystore); without it the mesh
+//! has no key.
+//!
 //! The item is made and read through `/usr/bin/security` ([`crate::keychain`]), so a new version
 //! of this plugin (another executable) does not make macOS ask the person again.
 //!
@@ -21,9 +27,32 @@
 
 pub use iroh::{PublicKey, SecretKey, Signature};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The Keychain (Secret Service) service of the machine key every app on this computer shares.
 const MACHINE_SERVICE: &str = "cortex-network machine";
+
+/// A secret store the app keeps and gives the mesh ([`use_store`]). Each value is one item named
+/// by a service and an account, as a Keychain item is; the account is a home folder's path, so a
+/// store whose app has one home, at a path that may move (a phone's), may name the item by its
+/// service alone. Every call may block.
+#[derive(Clone, Copy)]
+pub struct SecretStore {
+    /// The text kept for the service and account; `None` when there is none.
+    pub get: fn(&str, &str) -> Result<Option<String>, String>,
+    /// Keep the text (plain ASCII, no quotes or backslashes) for the service and account,
+    /// replacing what was kept.
+    pub set: fn(&str, &str, &str) -> Result<(), String>,
+}
+
+static STORE: OnceLock<SecretStore> = OnceLock::new();
+
+/// Keep the mesh's keys and secrets in the app's own store from now on, never in a file: given
+/// once per process, before the mesh starts (the first one given stays). On iOS and Android the
+/// mesh has no store without it.
+pub fn use_store(store: SecretStore) {
+    let _ = STORE.set(store);
+}
 
 pub struct Identity {
     pub secret: SecretKey,
@@ -68,11 +97,18 @@ impl Identity {
 /// A small secret of the cortex-network kept beside the keys (`crate::machine`'s rollback
 /// guard); `None` when there is none or no secret store answers.
 pub fn kept_get(service: &str, account: &str) -> Option<String> {
+    if let Some(store) = STORE.get() {
+        return (store.get)(service, account).ok().flatten();
+    }
     #[cfg(target_os = "macos")]
     {
         crate::keychain::get(service, account).ok().flatten()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     {
         secret::get(service, account).ok().flatten()
     }
@@ -81,11 +117,18 @@ pub fn kept_get(service: &str, account: &str) -> Option<String> {
 /// Keep a small secret of the cortex-network (plain ASCII, no quotes or backslashes); false when
 /// no secret store took it.
 pub fn kept_set(service: &str, account: &str, text: &str) -> bool {
+    if let Some(store) = STORE.get() {
+        return (store.set)(service, account, text).is_ok();
+    }
     #[cfg(target_os = "macos")]
     {
         crate::keychain::set(service, account, text).is_ok()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     {
         secret::set(service, account, text).is_ok()
     }
@@ -97,33 +140,20 @@ pub fn kept_set(service: &str, account: &str, text: &str) -> bool {
 fn load_or_create_kept(service: &str, account: &str, file: &Path) -> Result<Identity, String> {
     let file = file.to_path_buf();
     let from_file = std::fs::read_to_string(&file).ok().and_then(|text| parse(&text));
+    if let Some(store) = STORE.get() {
+        let get = || (store.get)(service, account).map_err(|error| format!("cannot read the mesh identity from the app's secret store: {error}"));
+        let set = |text: &str| (store.set)(service, account, text).map_err(|error| format!("cannot keep the mesh identity in the app's secret store: {error}"));
+        return kept_in(&get, &set, "the app's secret store", &file, from_file);
+    }
     #[cfg(target_os = "macos")]
     {
-        let account = account.to_owned();
-        match keychain::get(service, &account) {
-            Ok(Some(text)) => {
-                let secret = parse(&text).ok_or("the mesh identity in the Keychain is not a key")?;
-                // A file the move left behind (the same key) goes now.
-                if from_file.as_ref().is_some_and(|old| old.to_bytes() == secret.to_bytes()) {
-                    let _ = std::fs::remove_file(&file);
-                }
-                Ok(Identity { secret })
-            }
-            Ok(None) => {
-                let secret = from_file.unwrap_or_else(SecretKey::generate);
-                let text = hex::encode(secret.to_bytes());
-                keychain::set(service, &account, &text)?;
-                // The file is deleted only once the Keychain gives the same key back.
-                if keychain::get(service, &account).ok().flatten().as_deref() == Some(text.as_str()) {
-                    let _ = std::fs::remove_file(&file);
-                }
-                Ok(Identity { secret })
-            }
-            // The person denied access, or the Keychain is locked: the old file still works.
-            Err(error) => from_file.map(|secret| Identity { secret }).ok_or(error),
-        }
+        kept_in(&|| keychain::get(service, account), &|text| keychain::set(service, account, text), "the Keychain", &file, from_file)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        Err("this system has no secret store the mesh reaches: the app gives the mesh its own (`cortex_mesh::identity::use_store`) before the mesh starts".to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     {
         let account = account.to_owned();
         match secret::get(service, &account) {
@@ -176,9 +206,38 @@ fn load_or_create_kept(service: &str, account: &str, file: &Path) -> Result<Iden
     }
 }
 
+/// The key in a store that keeps it or fails (the Keychain, the app's own store), `get` and `set`
+/// being its item and `store` its name in a sentence. A key an older version left in `file` is
+/// moved into the store, and the file deleted once the store gives the same key back; nothing is
+/// written to the file. A store that does not answer (the person denied access, it is locked)
+/// leaves the old file's key in use, and with no file it is an error: a new key would be another
+/// identity.
+fn kept_in(get: &dyn Fn() -> Result<Option<String>, String>, set: &dyn Fn(&str) -> Result<(), String>, store: &str, file: &Path, from_file: Option<SecretKey>) -> Result<Identity, String> {
+    match get() {
+        Ok(Some(text)) => {
+            let secret = parse(&text).ok_or_else(|| format!("the mesh identity in {store} is not a key"))?;
+            // A file the move left behind (the same key) goes now.
+            if from_file.as_ref().is_some_and(|old| old.to_bytes() == secret.to_bytes()) {
+                let _ = std::fs::remove_file(file);
+            }
+            Ok(Identity { secret })
+        }
+        Ok(None) => {
+            let secret = from_file.unwrap_or_else(SecretKey::generate);
+            let text = hex::encode(secret.to_bytes());
+            set(&text)?;
+            if get().ok().flatten().as_deref() == Some(text.as_str()) {
+                let _ = std::fs::remove_file(file);
+            }
+            Ok(Identity { secret })
+        }
+        Err(error) => from_file.map(|secret| Identity { secret }).ok_or(error),
+    }
+}
+
 /// Write the key to its file, readable by the owner only (where no Secret Service keeps it). A
 /// file that already holds this key is left as it is.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 fn keep_in_file(file: &Path, secret: &SecretKey) -> Result<(), String> {
     let text = hex::encode(secret.to_bytes());
     if std::fs::read_to_string(file).ok().and_then(|old| parse(&old)).is_some_and(|old| old.to_bytes() == secret.to_bytes()) {
@@ -216,7 +275,7 @@ mod keychain {
 /// The Secret Service (libsecret), through `secret-tool`: an item whose attributes are the same
 /// service and account as the macOS Keychain item. The secret goes on stdin, never on a command
 /// line.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 mod secret {
     use std::io::Write;
     use std::process::{Command, Output, Stdio};

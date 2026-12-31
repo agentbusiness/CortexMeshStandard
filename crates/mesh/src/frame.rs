@@ -2,18 +2,21 @@
 //! [`FrameHost`] is the [`Host`] it gives the mesh. Calls go to the frame; a category served from a
 //! member is a client of the frame that serves it (the frame lets a client do that) and forwards
 //! every request the frame routes to it to the member, piping items, the result and cancellation.
+//! [`main_with`] adds what the app serves in its mesh plugin itself ([`Extra`]); [`serve_with`] is
+//! the same plugin as a task of a process that runs several, on a stream and environment it is
+//! given.
 
 use crate::config::Config;
 use crate::host::{CallStream, Client, Host, Route, Streamed};
 use crate::service::{Mesh, PROVIDES, SUBSCRIBES, lock};
 use cortex_protocol::contracts::lifecycle::{Hello, HelloAck, ProbeCheck, ProbeReport};
 use cortex_protocol::contracts::mesh::Card;
-use cortex_protocol::{BoxFuture, Call, Message, Plugin, RpcError, codes, run_plugin};
+use cortex_protocol::{BoxFuture, Call, Message, Plugin, PluginEnv, RpcError, codes, run_plugin, run_plugin_with};
 use futures_util::{SinkExt, StreamExt};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -23,6 +26,30 @@ use tokio_util::sync::CancellationToken;
 
 /// What only the app adds to this computer's card, given the app's frame connection.
 pub type Amend = for<'a> fn(&'a cortex_protocol::Ctx, &'a mut Card) -> BoxFuture<'a, ()>;
+
+/// The app's answer to one of its own methods ([`Extra::methods`]): the frame connection, the
+/// method and its params. It may hold what the app keeps while this plugin serves.
+pub type ExtraCall = Arc<dyn Fn(cortex_protocol::Ctx, String, Value) -> BoxFuture<'static, Result<Value, RpcError>> + Send + Sync>;
+
+/// The app told of one of the mesh's events ([`Extra::topics`]): the frame connection, the topic
+/// and its data.
+pub type ExtraEvent = Arc<dyn Fn(cortex_protocol::Ctx, String, Value) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// What an app serves in its mesh plugin beside `mesh@1` ([`main_with`]).
+#[derive(Clone, Default)]
+pub struct Extra {
+    /// Methods of the `mesh` category the app answers itself, with `call`; the frame routes them
+    /// to this plugin as any other.
+    pub methods: Vec<String>,
+    pub call: Option<ExtraCall>,
+    /// Topics of the mesh's own events the app is told of too, with `event`, once they are
+    /// published.
+    pub topics: Vec<String>,
+    pub event: Option<ExtraEvent>,
+    /// Methods of the app (whole names) a member that may work here calls on this computer as its
+    /// own window would ([`Host::serves_members`]).
+    pub serve_members: Vec<String>,
+}
 
 /// The window's pages, served by the frame's shell (the `browser` category its window serves).
 const BROWSER_OPEN: &str = "browser.open";
@@ -36,6 +63,7 @@ const HELLO_WAIT: Duration = Duration::from_secs(10);
 pub struct FrameHost {
     ctx: cortex_protocol::Ctx,
     amend: Option<Amend>,
+    extra: Arc<Extra>,
 }
 
 impl Streamed for cortex_protocol::CallStream {
@@ -72,7 +100,18 @@ impl Host for FrameHost {
     }
 
     fn publish(&self, topic: &str, data: Value) {
-        self.ctx.publish(topic, data);
+        let told = self.extra.event.as_ref().filter(|_| self.extra.topics.iter().any(|wanted| wanted == topic));
+        match told {
+            Some(event) => {
+                self.ctx.publish(topic, data.clone());
+                tokio::spawn(event(self.ctx.clone(), topic.to_owned(), data));
+            }
+            None => self.ctx.publish(topic, data),
+        }
+    }
+
+    fn serves_members(&self) -> &[String] {
+        &self.extra.serve_members
     }
 
     fn amend_card<'a>(&'a self, card: &'a mut Card) -> BoxFuture<'a, ()> {
@@ -83,7 +122,7 @@ impl Host for FrameHost {
     }
 
     fn route(&self, mesh: &Arc<Mesh>, route: Route) -> Option<BoxFuture<'static, Result<Client, RpcError>>> {
-        Some(Box::pin(open_client(mesh.clone(), self.ctx.env.home.clone(), route)))
+        Some(Box::pin(open_client(mesh.clone(), self.ctx.env.clone(), route)))
     }
 
     fn show_page(&self, tab: Option<String>, url: String, owner: String) -> BoxFuture<'static, Result<String, RpcError>> {
@@ -104,13 +143,13 @@ impl Host for FrameHost {
     }
 
     fn window_ticket(&self) -> Result<Value, RpcError> {
-        let frame = frame_info(&self.ctx.env.home).map_err(|e| RpcError::new(codes::UNAVAILABLE, e))?;
+        let frame = frame_info(&self.ctx.env).map_err(|e| RpcError::new(codes::UNAVAILABLE, e))?;
         Ok(json!({"token": frame.token}))
     }
 
     fn serve_window<'a>(&'a self, _node: &'a str, _params: Value, send: &'a mut SendStream, recv: &'a mut RecvStream) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let frame = frame_info(&self.ctx.env.home)?;
+            let frame = frame_info(&self.ctx.env)?;
             let stream = TcpStream::connect(("127.0.0.1", frame.port)).await.map_err(|e| format!("cannot reach this computer's frame: {e}"))?;
             let (mut read, mut write) = stream.into_split();
             let up = async {
@@ -134,16 +173,14 @@ struct FrameInfo {
     token: String,
 }
 
-/// This computer's frame: its port from `run/frame.json`; its token from `CORTEX_FRAME_TOKEN`,
-/// which the frame gives this plugin when it keeps the token out of the file, else from the file.
-fn frame_info(home: &Path) -> Result<FrameInfo, String> {
-    let path = home.join("run").join("frame.json");
+/// This computer's frame: its port from `run/frame.json`; its token as the frame gave it to this
+/// plugin when it keeps the token out of the file ([`PluginEnv::frame_token`]), else from the file.
+fn frame_info(env: &PluginEnv) -> Result<FrameInfo, String> {
+    let path = env.home.join("run").join("frame.json");
     let text = std::fs::read_to_string(&path).map_err(|error| format!("the frame is not running ({}: {error})", path.display()))?;
     let mut info: FrameInfo = serde_json::from_str(&text).map_err(|error| format!("{} is not valid: {error}", path.display()))?;
-    if let Ok(token) = std::env::var("CORTEX_FRAME_TOKEN")
-        && !token.is_empty()
-    {
-        info.token = token;
+    if let Some(token) = &env.frame_token {
+        info.token = token.clone();
     }
     if info.token.is_empty() {
         return Err("the frame gave the mesh no token".to_owned());
@@ -152,9 +189,9 @@ fn frame_info(home: &Path) -> Result<FrameInfo, String> {
 }
 
 /// Connect to this computer's frame as a client serving the route's category from its member.
-async fn open_client(mesh: Arc<Mesh>, home: PathBuf, route: Route) -> Result<Client, RpcError> {
+async fn open_client(mesh: Arc<Mesh>, env: PluginEnv, route: Route) -> Result<Client, RpcError> {
     let Route { category, contract, node, plugin, provides, scope, events, ended } = route;
-    let info = frame_info(&home).map_err(|e| RpcError::new(codes::UNAVAILABLE, e))?;
+    let info = frame_info(&env).map_err(|e| RpcError::new(codes::UNAVAILABLE, e))?;
     let url = format!("ws://127.0.0.1:{}/ws?token={}", info.port, info.token);
     let (socket, _) = tokio_tungstenite::connect_async(&url).await.map_err(|e| RpcError::new(codes::UNAVAILABLE, format!("cannot reach the frame's socket: {e}")))?;
     let (mut sink, mut source) = socket.split();
@@ -305,6 +342,7 @@ async fn open_client(mesh: Arc<Mesh>, home: PathBuf, route: Route) -> Result<Cli
 struct MeshPlugin {
     config: Config,
     amend: Option<Amend>,
+    extra: Arc<Extra>,
     mesh: OnceLock<Arc<Mesh>>,
 }
 
@@ -326,7 +364,7 @@ impl MeshPlugin {
             })
             .clone();
         if mesh.ctx.get().is_none() {
-            mesh.attach(Arc::new(FrameHost { ctx: ctx.clone(), amend: self.amend }));
+            mesh.attach(Arc::new(FrameHost { ctx: ctx.clone(), amend: self.amend, extra: self.extra.clone() }));
         }
         mesh
     }
@@ -335,6 +373,9 @@ impl MeshPlugin {
 impl Plugin for MeshPlugin {
     fn handle(&self, ctx: cortex_protocol::Ctx, call: Call) -> BoxFuture<'static, Result<Value, RpcError>> {
         let mesh = self.mesh(&ctx);
+        if let Some(own) = self.extra.call.as_ref().filter(|_| self.extra.methods.contains(&call.method)) {
+            return own(ctx, call.method, call.params);
+        }
         Box::pin(async move {
             let Call { method, params, items, cancel } = call;
             let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -386,9 +427,14 @@ impl Plugin for MeshPlugin {
 /// in its hello (its version is [`Config::version`]); `amend` adds what only the app knows to this
 /// computer's card. Exits the process with an error when the plugin cannot start.
 pub fn main(config: Config, plugin: &str, amend: Option<Amend>) {
+    main_with(config, plugin, amend, Extra::default());
+}
+
+/// [`main`], with what the app serves in its mesh plugin itself: its own methods, the mesh's events
+/// it acts on, and the methods its members call here ([`Extra`]).
+pub fn main_with(config: Config, plugin: &str, amend: Option<Amend>, extra: Extra) {
     let version = config.version.clone();
-    let version = version.as_str();
-    cortex_stats_kit::start("CORTEX_LOG", "info", plugin, version);
+    cortex_stats_kit::start("CORTEX_LOG", "info", plugin, &version);
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -396,12 +442,37 @@ pub fn main(config: Config, plugin: &str, amend: Option<Amend>) {
             std::process::exit(1);
         }
     };
-    let mut hello = Hello::new(plugin, version, cortex_protocol::contracts::mesh::CATEGORY, cortex_protocol::contracts::mesh::CONTRACT);
-    hello.provides = PROVIDES.iter().map(|m| (*m).to_owned()).collect();
-    hello.subscribes = SUBSCRIBES.iter().map(|t| (*t).to_owned()).collect();
-    let plugin_state = Arc::new(MeshPlugin { config, amend, mesh: OnceLock::new() });
+    let hello = hello(&config, plugin, &extra);
+    let plugin_state = Arc::new(MeshPlugin { config, amend, extra: Arc::new(extra), mesh: OnceLock::new() });
     if let Err(error) = runtime.block_on(run_plugin(hello, plugin_state)) {
         eprintln!("{plugin}: {error}");
         std::process::exit(1);
     }
+}
+
+/// [`main_with`] as a task of a process that runs several plugins: it serves on `stream`, a
+/// connection to the frame its caller made, as `env` says (the frame's token too,
+/// [`PluginEnv::frame_token`]), and reads nothing from the process's environment; it starts no
+/// runtime and no statistics of its own. Give the mesh its secret store first where the system has
+/// none ([`crate::identity::use_store`]). Returns when the frame closes
+/// or shuts the plugin down, with the mesh stopped (the process goes on without it), or with the
+/// error that kept it from starting (the mesh identity cannot be read, the frame refused its hello).
+pub async fn serve_with<S>(config: Config, plugin: &str, amend: Option<Amend>, extra: Extra, env: PluginEnv, stream: S) -> Result<(), RpcError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let hello = hello(&config, plugin, &extra);
+    let mesh = Arc::new(Mesh::new(config.clone(), &env.home).map_err(|error| RpcError::new(codes::UNAVAILABLE, format!("the mesh identity cannot be read: {error}")))?);
+    let plugin_state = Arc::new(MeshPlugin { config, amend, extra: Arc::new(extra), mesh: OnceLock::from(mesh.clone()) });
+    let served = run_plugin_with(hello, plugin_state, env, stream).await;
+    mesh.stop().await;
+    served
+}
+
+/// The mesh plugin's hello: `mesh@1`'s methods and the app's own, and what the mesh hears.
+fn hello(config: &Config, plugin: &str, extra: &Extra) -> Hello {
+    let mut hello = Hello::new(plugin, &config.version, cortex_protocol::contracts::mesh::CATEGORY, cortex_protocol::contracts::mesh::CONTRACT);
+    hello.provides = PROVIDES.iter().map(|m| (*m).to_owned()).chain(extra.methods.iter().cloned()).collect();
+    hello.subscribes = SUBSCRIBES.iter().map(|t| (*t).to_owned()).collect();
+    hello
 }

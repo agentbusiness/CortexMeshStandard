@@ -24,7 +24,12 @@ ask again later), the message says what went wrong for a person.
 `conn::Connection` is one bidirectional link: it sends requests and matches answers by `id`, streams
 items (`CallStream`), routes incoming requests to a `Handler` and events to subscribers. A plugin
 runs inside `plugin::run_plugin`: it says hello (`lifecycle::Hello`: name, version, category,
-contract, what it provides and subscribes to), then serves.
+contract, what it provides and subscribes to), then serves. `run_plugin` reads its environment
+(`PluginEnv::from_env`) and connects to the frame's socket; `plugin::run_plugin_with` takes both
+from its caller (a `PluginEnv` and any stream), so one process can run several plugins, each as a
+task on a connection of its own. The frame's token reaches the one plugin it lets connect as a
+client, its mesh, as `PluginEnv::frame_token` (`CORTEX_FRAME_TOKEN` for a plugin started as a
+program; given in-process otherwise).
 
 Between members a QUIC connection (iroh, TLS 1.3 end to end) carries the same messages: every
 request is its own bidirectional stream on the ALPN `cortex/frame/2` (see [discovery](discovery.md)).

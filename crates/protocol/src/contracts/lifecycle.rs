@@ -44,7 +44,7 @@ pub struct Hello {
     /// frame refuses every other method of the category from a shell.
     #[serde(default)]
     pub commands: Vec<String>,
-    /// Filled in by `run_plugin` from the environment.
+    /// Filled in by `run_plugin` from the environment (by `run_plugin_with` from the one it is given).
     #[serde(default)]
     pub instance: String,
     #[serde(default)]

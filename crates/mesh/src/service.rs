@@ -1026,10 +1026,11 @@ impl Mesh {
     }
 
     /// Whether a member may call `method` here as this computer's own window would: the method is
-    /// under a prefix the configuration serves to members (`serve_members`), the member is in
-    /// the network's log and may work here.
+    /// under a prefix the configuration serves to members (`serve_members`) or one the app serves
+    /// them ([`crate::Host::serves_members`]), the member is in the network's log and may work here.
     pub fn serves_member(&self, node: &str, method: &str) -> bool {
-        let served = lock(&self.options).serve_members.iter().any(|prefix| method.starts_with(prefix.as_str()));
+        let configured = lock(&self.options).serve_members.iter().any(|prefix| method.starts_with(prefix.as_str()));
+        let served = configured || self.ctx().is_ok_and(|host| host.serves_members().iter().any(|served| served == method));
         served && self.in_log(node) && self.may_work(node)
     }
 
@@ -1338,7 +1339,7 @@ impl Mesh {
             methods::FILE_SEND => {
                 let params: FileSendParams = parse_params(params)?;
                 let node = self.resolve_node(&params.member).ok_or_else(|| RpcError::not_found("no such member"))?;
-                to_value(&self.file_send(&node, &params.path).await?)
+                to_value(&self.file_send(&node, &params.path, params.to_person).await?)
             }
             other => Err(RpcError::unknown_method(other)),
         }

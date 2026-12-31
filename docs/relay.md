@@ -1,4 +1,4 @@
-# The relay and the call forwarder
+# The relay, the call forwarder and the push sender
 
 Computers of a mesh talk to each other directly whenever they can. When they cannot (an office
 firewall, a mobile or hotel network), a neighbour of both passes their packets on
@@ -78,3 +78,48 @@ app's to choose, and to tell every computer of the call.
 
 In its log: each computer that joins or leaves a call's forwarding, by the first characters of
 its id and of the room's digest.
+
+## The push sender
+
+A phone's app is stopped soon after it is left, and then no computer of the mesh can reach it. The
+push sender wakes it: a computer that holds the phone's sealed token asks the sender, and the sender
+asks Apple's push service (an iPhone) or Google's (Firebase Cloud Messaging, Android) to wake that
+phone. The push carries no content: Apple and Google see only that an app woke a phone, and the
+phone then asks its computers what to show.
+
+It is `crates/push` (`cortex-push`). The library is the seal, all a phone links; the program
+`cortex-push-sender` (feature `sender`) is the one part of the SDK that calls a cloud service. One
+sender serves the phones of every app that seals to its key; where it runs, and the proxy in front
+of it that ends TLS, are the app's.
+
+- **A sealed token is the right to wake one phone, and nothing more.** The phone seals its push
+  token, its app's id there and its push environment (`cortex_push::Token`) to the sender's public
+  key and hands the sealed bytes to its computers; no computer sees the token. The seal, version 1:
+  `[1][ephemeral X25519 public key, 32][nonce, 12][ChaCha20-Poly1305 ciphertext and tag]`, its key
+  HKDF-SHA256 of the X25519 secret with the salt `ephemeral public key ‖ sender's public key` and
+  the info `cortex-push/1`, which is the associated data too.
+- **Its key** is `GET /push/v1/key` → `{"key": "<base64>"}`, never cached.
+- **A wake** is `POST /push/v1/wake` `{"sealed": "<base64>"}`, answered 202 (sent); 429 (held
+  back: five wakes a minute per token, or Apple or Google holds back; `Retry-After`); 410 (the
+  token can no longer wake the phone: sealed to a key the sender no longer holds, or Apple or Google
+  says it is gone; the computer drops it and the phone gives a new one); 503 (no key here for that
+  platform); 502 (Apple or Google refused, or did not answer); 400 (not a wake).
+- **An iPhone** is sent an alert that names the key `WAKE` (`cortex_push::ALERT_KEY`) of the app's
+  `Localizable.strings` and carries no words, marked for the app's notification extension
+  (`mutable-content`); an Android phone a data message of high priority, for the app's package only.
+- **It keeps no records.** It forwards and forgets: the wake counts are held in memory for a minute,
+  by a digest of the token, and its log never holds a token.
+
+Its settings come from the environment; every key is a secret the place it runs keeps for it
+(mounted as a file), and the sender only reads it:
+
+| Variable | Meaning |
+|---|---|
+| `PUSH_SEAL_KEY_FILE` | its seal key, base64 of 32 random bytes (`head -c 32 /dev/urandom \| base64`), needed; a new key makes every phone seal its token again |
+| `APNS_KEY_FILE`, `APNS_KEY_ID`, `APNS_TEAM_ID` | Apple's push key (the `.p8` file), its id and the developer team's id, all three or none |
+| `FCM_CREDENTIALS_FILE` | the Firebase project's service account key (its JSON file) |
+| `PUSH_PORT` | its plain HTTP port, for the proxy in front; 7844 |
+
+At least one platform is given. Apple is shown a token signed with the push key (ES256) over
+HTTP/2, made again every 40 minutes; Google one it gives for a token signed with the service
+account (RS256), kept until five minutes before it ends.

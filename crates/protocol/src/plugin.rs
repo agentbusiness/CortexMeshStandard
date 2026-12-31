@@ -10,6 +10,12 @@
 //!   repository, edited in place
 //! - `CORTEX_PLUGIN_LIVE`: this plugin's folder in the live folder (`<live>/plugins/<id>`), where
 //!   its data is read from when present; unset in safe mode (packaged data only)
+//! - `CORTEX_FRAME_TOKEN`: the frame's API token, for the one plugin the frame lets connect to it as
+//!   a client (the mesh: a member's model or window); unset for every other
+//!
+//! [`run_plugin`] reads them and connects to the socket. [`run_plugin_with`] takes the environment
+//! and the stream from its caller instead, so one process can run several plugins, each as a task
+//! on a stream of its own.
 
 use crate::conn::{BoxFuture, Connection, Handler, IncomingRequest, ItemSink};
 use crate::contracts::lifecycle::{DrainParams, DrainResult, Health, Hello, HelloAck, ProbeReport, methods as lifecycle_methods};
@@ -59,7 +65,7 @@ pub fn on_connected(hook: ConnectedHook) {
 }
 
 /// Environment the frame gives every plugin process.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PluginEnv {
     pub socket: PathBuf,
     pub instance: String,
@@ -70,6 +76,24 @@ pub struct PluginEnv {
     /// The plugin's folder in the live folder (see the module doc). It may not exist yet: the live
     /// folder is created after the first start, so readers check it on every read.
     pub live_dir: Option<PathBuf>,
+    /// The frame's API token, given to the plugin that connects to the frame as a client (see the
+    /// module doc); a process that runs several plugins hands it over here, in no variable of the
+    /// process. A secret: never printed.
+    pub frame_token: Option<String>,
+}
+
+impl std::fmt::Debug for PluginEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginEnv")
+            .field("socket", &self.socket)
+            .field("instance", &self.instance)
+            .field("home", &self.home)
+            .field("data_dir", &self.data_dir)
+            .field("live_root", &self.live_root)
+            .field("live_dir", &self.live_dir)
+            .field("frame_token", &self.frame_token.as_ref().map(|_| "(given)"))
+            .finish()
+    }
 }
 
 impl PluginEnv {
@@ -93,6 +117,7 @@ impl PluginEnv {
             data_dir: PathBuf::from(var("CORTEX_PLUGIN_DATA")?),
             live_root: std::env::var_os("CORTEX_LIVE").filter(|value| !value.is_empty()).map(PathBuf::from),
             live_dir: std::env::var_os("CORTEX_PLUGIN_LIVE").filter(|value| !value.is_empty()).map(PathBuf::from),
+            frame_token: std::env::var("CORTEX_FRAME_TOKEN").ok().filter(|token| !token.is_empty()),
         })
     }
 }
@@ -355,16 +380,27 @@ impl<P: Plugin> Handler for Host<P> {
 
 /// Connect to the frame, say hello and serve until shutdown or until the frame disconnects.
 /// Returns after a clean shutdown; the caller should then exit the process.
-pub async fn run_plugin<P: Plugin>(mut hello: Hello, plugin: Arc<P>) -> Result<(), RpcError> {
+pub async fn run_plugin<P: Plugin>(hello: Hello, plugin: Arc<P>) -> Result<(), RpcError> {
     let env = PluginEnv::from_env()?;
-    hello.pid = std::process::id();
-    hello.instance = env.instance.clone();
     // The frame listens on a Unix socket, and on Windows on a named pipe of the same name.
     #[cfg(unix)]
     let stream = tokio::net::UnixStream::connect(&env.socket).await;
     #[cfg(windows)]
     let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(&env.socket);
     let stream = stream.map_err(|error| RpcError::internal(format!("cannot connect to frame at {}: {error}", env.socket.display())))?;
+    run_plugin_with(hello, plugin, env, stream).await
+}
+
+/// Say hello on `stream`, a connection to the frame the caller made, and serve until shutdown or
+/// until the frame disconnects. `env` is what the plugin is told of itself (its instance, home and
+/// folders); nothing is read from the process's environment.
+pub async fn run_plugin_with<P, S>(mut hello: Hello, plugin: Arc<P>, env: PluginEnv, stream: S) -> Result<(), RpcError>
+where
+    P: Plugin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    hello.pid = std::process::id();
+    hello.instance = env.instance.clone();
     let ctx = Ctx { conn: Arc::new(OnceLock::new()), env, ack: Arc::new(OnceLock::new()), ack_ready: Arc::new(Notify::new()) };
     let exit = CancellationToken::new();
     let host = Arc::new(Host {

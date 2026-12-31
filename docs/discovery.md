@@ -6,7 +6,12 @@ Each app installation is a node with one Ed25519 key, made on first start and ke
 (macOS) or the Secret Service (Linux) under `<app> mesh identity`, the home folder as account. A
 node id is the public key in hex. The key never leaves the store; a model never holds it. On macOS the store is
 always the login Keychain of the account the app runs as, found from the account database: an
-app started with another `HOME` keeps its key there too, and macOS never asks for a Keychain.
+app started with another `HOME` keeps its key there too, and macOS never asks for a Keychain. An app
+may give the mesh a store of its own before the mesh starts (`identity::use_store`, a `get` and a
+`set` by service and account): every key and secret of the mesh is kept there then, never in a
+file. On iOS and Android, where the SDK reaches no store, the app gives one (its Keychain, the
+Android Keystore); a store whose app has one home at a path that may move may name an item by its
+service alone.
 
 Every app of this person on one computer also reads one **machine key** (`cortex-network machine`).
 It never connects; it signs the apps of its own computer into the network, so an app that starts

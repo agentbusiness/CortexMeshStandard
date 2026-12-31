@@ -18,6 +18,7 @@ before any change. Every rule is a hard rule: a change that breaks one is not me
 | `cortex-model-kit` | Engine-neutral model output parsing and chat templating |
 | `cortex-sandbox-kit` | The write sandbox commands run in |
 | `cortex-shared-models` | The models folder every app on a computer shares |
+| `cortex-push` | The sealed push token, and the push sender (feature `sender`) |
 | `ui/theme-cortex` | The design tokens and styles every app's window uses |
 | `ui/settings-mesh` | The Settings > Mesh page |
 
@@ -50,7 +51,9 @@ before any change. Every rule is a hard rule: a change that breaks one is not me
    caller. No configuration for what has one right value. No dead code, no commented-out code, no
    `#[allow(dead_code)]`, no TODO.
 7. **Secrets live in the Keychain or the Secret Service**, never in a file, a log or the graph.
-8. **Local only.** Nothing here calls a cloud service. Relays are what the app declares.
+8. **Local only.** Nothing here calls a cloud service, except the push sender's program
+   (`cortex-push-sender`), which calls Apple's and Google's push services; nothing else does.
+   Relays are what the app declares.
 9. **No tests, harnesses or check scripts in this repository.** A crate is exercised for real
    through an app's plugin `probe`; a change is checked by building every app on it and using it.
 10. **No locks held across an `.await`; no sleeps as waits.** Wait on the event, a channel or a

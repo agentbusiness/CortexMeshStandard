@@ -428,6 +428,10 @@ pub struct Usage {
     pub draft_total: u32,
     #[serde(default)]
     pub slot: Option<u32>,
+    /// What the call cost in US dollars, when the provider reports it per call; absent when it
+    /// does not (a caller that knows the provider's rates prices the tokens itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

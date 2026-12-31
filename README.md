@@ -13,9 +13,9 @@ Rules for changing it: [AGENTS.md](AGENTS.md).
 
 | Crate | What it does |
 |---|---|
-| `cortex-protocol` | CPP/1 messages, codec, connection, plugin runtime; the shared contracts |
+| `cortex-protocol` | CPP/1 messages, codec, connection, plugin runtime (one plugin a process, or several on streams their process makes); the shared contracts |
 | `cortex-local` | This person's folders on a computer, the cortex-network folder, the running apps |
-| `cortex-mesh` | The mesh itself; `cortex_mesh::frame` is a frame app's whole mesh plugin |
+| `cortex-mesh` | The mesh itself; `cortex_mesh::frame` is a frame app's whole mesh plugin, with what the app serves in it itself |
 | `cortex-call` | Audio and video calls between computers of the mesh: voice, video, control of a shared screen, the forwarder's client |
 | `cortex-call-forwarder` | The call forwarder; an app builds its binary in one line |
 | `cortex-service-kit` | Calling a shared service |
@@ -23,6 +23,7 @@ Rules for changing it: [AGENTS.md](AGENTS.md).
 | `cortex-model-kit` | Model output parsing and chat templating for model plugins |
 | `cortex-sandbox-kit` | The write sandbox commands run in |
 | `cortex-shared-models` | The models folder every app on a computer shares |
+| `cortex-push` | The sealed push token, and the push sender (feature `sender`) |
 
 | UI (`ui/`) | What it is |
 |---|---|
@@ -52,7 +53,7 @@ package's README says how).
 - [Handover between apps on one computer](docs/handover.md)
 - [Shared services](docs/services.md)
 - [Calls](docs/calls.md)
-- [The relay and the call forwarder](docs/relay.md)
+- [The relay, the call forwarder and the push sender](docs/relay.md)
 
 ## Building
 

@@ -123,9 +123,18 @@ impl Role {
 
 /// The params that name the one thing a call is about, and the kind of scope each names: a
 /// shared call whose params carry one of them is about `<kind>:<id>` (`preview:<preview id>`,
-/// `board:<mockup id>`), and the providing mesh checks the shares on that scope. A service names
-/// its thing with these params so that a share can reach it; nothing else is declared.
-pub const SCOPE_PARAMS: &[(&str, &str)] = &[("preview_id", "preview"), ("mockup_id", "board")];
+/// `board:<mockup id>`, `document:<document id>`, `session:<session id>`), and the providing mesh
+/// checks the shares on that scope. A service names its thing with these params so that a share
+/// can reach it; nothing else is declared. The first found counts, in this order.
+pub const SCOPE_PARAMS: &[(&str, &str)] = &[
+    ("preview_id", "preview"),
+    ("mockup_id", "board"),
+    ("pictures_id", "pictures"),
+    ("render_id", "render"),
+    ("document_id", "document"),
+    ("part_id", "part"),
+    ("session_id", "session"),
+];
 
 /// The scope a call's params name ([`SCOPE_PARAMS`], the first found), as `<kind>:<id>`.
 pub fn scope_of(params: &Value) -> Option<String> {
@@ -153,7 +162,8 @@ pub fn scope_param(kind: &str) -> Option<&'static str> {
 ///    change a thing; `run` never crosses computers.
 /// 3. A guest (`Caller::app` is [`GUEST_APP`]) reaches only `read` and `send` methods of the
 ///    scope its link names, within its link's role, and only methods of a service whose audience
-///    is not `peers`.
+///    is not `peers`. Its calls carry `caller {app: guest, node: guest:<link key, 12 characters>,
+///    name: the link's name or Guest}`.
 pub const GUEST_APP: &str = "guest";
 
 /// The verb a service's page method ends with: a guest's browser loads a scope's page and its
@@ -288,7 +298,8 @@ impl Share {
 pub struct Caller {
     /// The asking app's software id, as it declares it.
     pub app: String,
-    /// Its mesh node id, and the computer's name.
+    /// Its mesh node id, and the computer's name. A guest: `guest:<the first 12 characters of its
+    /// link's key>`, and the link's name (`Guest` when it has none).
     pub node: String,
     #[serde(default)]
     pub name: String,

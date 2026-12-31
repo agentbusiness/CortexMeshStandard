@@ -1,12 +1,15 @@
 //! Files sent to a member as a stream (`mesh.file.send`, served as `mesh.file.put`): what a lent
-//! call needs on the lender (the files its declared file params name, [`crate::Lent`]). The stream starts with one
-//! `Req {name, bytes, sha256}`; the file's bytes follow as they are, any size (a frame envelope's
-//! 64 MiB limit does not apply), and one `Res {path, bytes}` answers once they are written and
-//! checked. Files land in `<home>/mesh/inbox/` (bytes, not records) and are removed a day later.
+//! call needs on the lender (the files its declared file params name, [`crate::Lent`]), or a file
+//! for the person there (`to_person`). The stream starts with one `Req {name, bytes, sha256,
+//! to_person}`; the file's bytes follow as they are, any size (a frame envelope's 64 MiB limit does
+//! not apply), and one `Res {path, bytes}` answers once they are written and checked. A file keeps
+//! its own name, as `<sha256>/<name>`: one for a call in `<home>/mesh/inbox/`, removed a day later;
+//! one for the person in `<home>/mesh/received/`, kept until the app moves it, and told to the app
+//! as `mesh.file.received`. Bytes, not records.
 
 use crate::service::Mesh;
 use cortex_protocol::codec::{read_message, write_message};
-use cortex_protocol::contracts::mesh::{FileSent, INBOX_DIR};
+use cortex_protocol::contracts::mesh::{FileReceived, FileSent, INBOX_DIR, RECEIVED_DIR, topics};
 use cortex_protocol::{Message, RpcError, codes};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde_json::{Value, json};
@@ -15,16 +18,40 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// A file in the inbox is removed after this long.
+/// A file in the inbox (and a file that never finished arriving) is removed after this long.
 const KEEP: Duration = Duration::from_secs(24 * 3600);
+/// The longest name a file keeps, in bytes (what file systems hold).
+const NAME_BYTES: usize = 255;
 
 pub fn inbox(home: &Path) -> PathBuf {
     home.join(INBOX_DIR)
 }
 
-/// The name's extension, kept when it is plain (`png`, `jpg`).
-fn extension(name: &str) -> String {
-    Path::new(name).extension().map(|ext| ext.to_string_lossy().to_ascii_lowercase()).filter(|ext| ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or_else(|| "bin".to_owned())
+/// Where the person's files arrive.
+pub fn received(home: &Path) -> PathBuf {
+    home.join(RECEIVED_DIR)
+}
+
+/// The name a file keeps here: the last part of the name it was sent with, without control
+/// characters and with `-` for a colon (on Windows `C:name` would name a place on a drive, and
+/// `name:x` a stream), at most [`NAME_BYTES`] (its extension kept); `file` when nothing is left.
+fn kept_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last.chars().filter(|c| !c.is_control()).map(|c| if c == ':' { '-' } else { c }).collect();
+    let clean = clean.trim();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return "file".to_owned();
+    }
+    if clean.len() <= NAME_BYTES {
+        return clean.to_owned();
+    }
+    let extension = Path::new(clean).extension().and_then(|ext| ext.to_str()).filter(|ext| ext.len() <= 16).map(|ext| format!(".{ext}")).unwrap_or_default();
+    let stem = &clean[..clean.len() - extension.len()];
+    let mut cut = NAME_BYTES - extension.len();
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{extension}", &stem[..cut])
 }
 
 impl Mesh {
@@ -50,23 +77,26 @@ impl Mesh {
     }
 }
 
-/// The serving side: the stream's bytes into the inbox, checked against the hash it named.
-pub async fn receive(home: &Path, params: &Value, send: &mut SendStream, recv: &mut RecvStream) -> Result<(), String> {
+/// The serving side: the stream's bytes from member `node` into the inbox, or into the received
+/// folder when they are for the person, checked against the hash it named.
+pub async fn receive(mesh: &Mesh, node: &str, params: &Value, send: &mut SendStream, recv: &mut RecvStream) -> Result<(), String> {
     let answer = |outcome: Result<Value, RpcError>| match outcome {
         Ok(result) => Message::Res { id: 1, ok: true, result: Some(result), error: None },
         Err(error) => Message::Res { id: 1, ok: false, result: None, error: Some(error) },
     };
-    let name = params.get("name").and_then(Value::as_str).unwrap_or("file");
+    let name = kept_name(params.get("name").and_then(Value::as_str).unwrap_or_default());
     let bytes = params.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    let to_person = params.get("to_person").and_then(Value::as_bool).unwrap_or(false);
     let expected = params.get("sha256").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
     if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
         let _ = write_message(send, &answer(Err(RpcError::invalid_params("`sha256` is the file's hash, hex")))).await;
         return Ok(());
     }
-    let dir = inbox(home);
+    let dir = if to_person { received(&mesh.home) } else { inbox(&mesh.home) };
     let _ = std::fs::create_dir_all(&dir);
-    sweep(&dir);
-    let path = dir.join(format!("{expected}.{}", extension(name)));
+    sweep(&dir, !to_person);
+    let folder = dir.join(&expected);
+    let path = folder.join(&name);
     let partial = dir.join(format!("{expected}.part"));
     let outcome = async {
         let mut file = tokio::fs::File::create(&partial).await.map_err(|e| format!("cannot write the file here: {e}"))?;
@@ -86,10 +116,19 @@ pub async fn receive(home: &Path, params: &Value, send: &mut SendStream, recv: &
         if got != expected {
             return Err("the file arrived changed; send it again".to_owned());
         }
+        tokio::fs::create_dir_all(&folder).await.map_err(|e| format!("cannot write the file here: {e}"))?;
         tokio::fs::rename(&partial, &path).await.map_err(|e| e.to_string())?;
         Ok::<(), String>(())
     }
     .await;
+    if outcome.is_ok()
+        && to_person
+        && let Ok(ctx) = mesh.ctx()
+    {
+        let member_name = mesh.member(node).map(|member| member.name).unwrap_or_default();
+        let told = FileReceived { member: node.to_owned(), member_name, name: name.clone(), path: path.to_string_lossy().into_owned(), bytes };
+        ctx.publish(topics::FILE_RECEIVED, serde_json::to_value(told).unwrap_or(Value::Null));
+    }
     let message = match outcome {
         Ok(()) => answer(Ok(json!({ "path": path.to_string_lossy(), "bytes": bytes }))),
         Err(why) => {
@@ -100,20 +139,26 @@ pub async fn receive(home: &Path, params: &Value, send: &mut SendStream, recv: &
     write_message(send, &message).await.map_err(|e| e.to_string())
 }
 
-/// Files older than a day go.
-fn sweep(dir: &Path) {
+/// What is older than a day goes: everything in the inbox (`all`), only files that never finished
+/// arriving in the received folder.
+fn sweep(dir: &Path, all: bool) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        let old = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age > KEEP);
+        let path = entry.path();
+        if !all && path.extension().is_none_or(|ext| ext != "part") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let old = meta.modified().ok().and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age > KEEP);
         if old {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = if meta.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
         }
     }
 }
 
 impl Mesh {
-    /// One file to a member's inbox, as a stream.
-    pub async fn file_send(&self, node: &str, path: &str) -> Result<FileSent, RpcError> {
+    /// One file to a member's inbox, as a stream; `to_person`: to the person there instead.
+    pub async fn file_send(&self, node: &str, path: &str, to_person: bool) -> Result<FileSent, RpcError> {
         let (connection, _used) = self.reach(node).await?;
         let source = PathBuf::from(path);
         let meta = tokio::fs::metadata(&source).await.map_err(|_| RpcError::not_found(format!("{path} is not on this computer")))?;
@@ -139,7 +184,11 @@ impl Mesh {
         };
         let (mut send, mut recv) = connection.open_bi().await.map_err(|e| RpcError::new(codes::UNAVAILABLE, format!("cannot open a stream to the member: {e}")).retryable())?;
         let name = source.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let request = Message::Req { id: 1, method: "mesh.file.put".to_owned(), params: json!({ "name": name, "bytes": meta.len(), "sha256": hash }) };
+        let mut put = json!({ "name": name, "bytes": meta.len(), "sha256": hash });
+        if to_person {
+            put["to_person"] = json!(true);
+        }
+        let request = Message::Req { id: 1, method: "mesh.file.put".to_owned(), params: put };
         write_message(&mut send, &request).await.map_err(|e| RpcError::new(codes::UNAVAILABLE, e.to_string()).retryable())?;
         let mut file = tokio::fs::File::open(&source).await.map_err(|e| RpcError::internal(e.to_string()))?;
         let mut chunk = vec![0u8; 256 * 1024];

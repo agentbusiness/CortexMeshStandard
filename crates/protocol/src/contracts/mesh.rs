@@ -135,7 +135,9 @@ pub mod methods {
     /// member (a server node): only the layers it lacks travel, as a stream; it is loaded there.
     pub const IMAGE_PUSH: &str = "mesh.image.push";
     /// [`super::FileSendParams`] -> [`super::FileSent`]: one file sent to a member as a stream
-    /// (any size), kept in its inbox for the call that needs it there (a picture to change).
+    /// (any size), under its own name: kept in the member's inbox for the call that needs it there
+    /// (a picture to change), or, sent to the person there, in its received folder and told as
+    /// [`super::topics::FILE_RECEIVED`].
     pub const FILE_SEND: &str = "mesh.file.send";
 }
 
@@ -200,8 +202,12 @@ pub mod alpns {
 pub const PRESENCE_PER_SECOND: u32 = 20;
 
 /// Where a member's files arrive (`mesh.file.send`), under the home: only these and picture keys
-/// may name a file in a lent picture job.
+/// may name a file in a lent picture job. Each is `<sha256>/<its own name>`, removed a day later.
 pub const INBOX_DIR: &str = "mesh/inbox";
+
+/// Where the files a member sent to the person arrive ([`FileSendParams::to_person`]), under the
+/// home, as `<sha256>/<its own name>`: they stay until the app moves them away.
+pub const RECEIVED_DIR: &str = "mesh/received";
 
 pub mod topics {
     /// [`super::Changed`]: members, cards, reachability or served categories changed.
@@ -209,6 +215,8 @@ pub mod topics {
     /// [`super::Presence`]: someone is looking at a shared scope, and where they point. Never
     /// stored.
     pub const PRESENCE: &str = "mesh.presence";
+    /// [`super::FileReceived`]: a member sent the person here a file; it is in [`super::RECEIVED_DIR`].
+    pub const FILE_RECEIVED: &str = "mesh.file.received";
 }
 
 /// [`methods::SHARE_SET`].
@@ -386,6 +394,10 @@ pub struct GuestInviteParams {
     /// (`crate::contracts::service::PAGE_READ`); empty for a site (the gateway keeps its files).
     #[serde(default)]
     pub page: String,
+    /// What the person calls the link ("for the printer"), at most 80 characters; empty: no name.
+    /// A guest's calls carry it as `caller.name`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 /// A guest link, once: its token is not kept here (only its hash), so the link is copied now.
@@ -412,6 +424,9 @@ pub struct GuestInfo {
     pub role: String,
     pub until_ms: u64,
     pub created_ms: u64,
+    /// The link's name ([`GuestInviteParams::name`]); empty: none.
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -500,11 +515,30 @@ pub struct FileSendParams {
     pub member: String,
     /// An absolute path on this computer.
     pub path: String,
+    /// For the person at the member, not for a call: it lands in the member's [`RECEIVED_DIR`] and
+    /// the member tells its app ([`topics::FILE_RECEIVED`]). A member on a version before 3.2
+    /// keeps it in its inbox and tells nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_person: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct FileSent {
-    /// Where it is on the member (under its [`INBOX_DIR`]).
+    /// Where it is on the member (under its [`INBOX_DIR`], or its [`RECEIVED_DIR`] for the person).
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// [`topics::FILE_RECEIVED`]: a file a member sent to the person here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct FileReceived {
+    /// The member that sent it (node id), and its name.
+    pub member: String,
+    #[serde(default)]
+    pub member_name: String,
+    /// The file's own name, as it is kept.
+    pub name: String,
+    /// Where it is on this computer (under [`RECEIVED_DIR`]).
     pub path: String,
     pub bytes: u64,
 }

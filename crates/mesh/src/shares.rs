@@ -50,6 +50,8 @@ pub struct GuestRec {
     pub created_ms: u64,
     /// The read method that serves the scope's page (empty for a site).
     pub page: String,
+    /// What the person calls the link; empty: no name.
+    pub name: String,
 }
 
 #[derive(Default)]
@@ -94,9 +96,9 @@ impl Mesh {
         }
         *lock(&self.shares.list) = shares;
         let mut guests = Vec::new();
-        for (key, scope, role, until_ms, created_ms, page) in sharing.guests {
+        for (key, scope, role, until_ms, created_ms, page, name) in sharing.guests {
             if let Some(role) = Role::parse(&role).filter(|role| role.for_guests()) {
-                guests.push(GuestRec { key, scope, role, until_ms, created_ms, page });
+                guests.push(GuestRec { key, scope, role, until_ms, created_ms, page, name });
             }
         }
         *lock(&self.shares.guests) = guests;
@@ -238,15 +240,16 @@ impl Mesh {
         if !fits {
             return Err(RpcError::invalid_params(format!("`page` names the method that serves the scope's page, ending with `.{}`", svc::PAGE_READ)));
         }
+        let name: String = params.name.trim().chars().filter(|c| !c.is_control()).take(80).collect();
         let token = new_token();
         let key = token_hash(&token);
         let created_ms = now_ms();
         let domain = self.gateway_guest_put(&key, params.until_ms).await?;
-        lock(&self.shares.guests).push(GuestRec { key: key.clone(), scope: scope.clone(), role, until_ms: params.until_ms, created_ms, page: page.clone() });
+        lock(&self.shares.guests).push(GuestRec { key: key.clone(), scope: scope.clone(), role, until_ms: params.until_ms, created_ms, page: page.clone(), name: name.clone() });
         let node = json!({
             "label": "GuestLink",
             "key": key,
-            "props": { "scope": scope, "role": role.as_str(), "until_ms": params.until_ms, "revoked": false, "created_ms": created_ms, "page": page },
+            "props": { "scope": scope, "role": role.as_str(), "until_ms": params.until_ms, "revoked": false, "created_ms": created_ms, "page": page, "name": name },
         });
         self.write(Write::Put(vec![node], Vec::new()));
         self.notify("guests");
@@ -276,7 +279,7 @@ impl Mesh {
         lock(&self.shares.guests)
             .iter()
             .filter(|guest| guest.until_ms > now && (scope.is_empty() || guest.scope == scope))
-            .map(|guest| GuestInfo { key: guest.key.clone(), scope: guest.scope.clone(), role: guest.role.as_str().to_owned(), until_ms: guest.until_ms, created_ms: guest.created_ms })
+            .map(|guest| GuestInfo { key: guest.key.clone(), scope: guest.scope.clone(), role: guest.role.as_str().to_owned(), until_ms: guest.until_ms, created_ms: guest.created_ms, name: guest.name.clone() })
             .collect()
     }
 
@@ -308,8 +311,8 @@ impl Mesh {
         if !params.is_object() {
             params = json!({});
         }
-        let caller =
-            Caller { app: svc::GUEST_APP.to_owned(), node: format!("guest:{}", &key[..key.len().min(12)]), name: "Guest".to_owned(), local: false, session_id: String::new(), by: "person".to_owned(), ..Caller::default() };
+        let name = if guest.name.is_empty() { "Guest".to_owned() } else { guest.name.clone() };
+        let caller = Caller { app: svc::GUEST_APP.to_owned(), node: format!("guest:{}", &key[..key.len().min(12)]), name, local: false, session_id: String::new(), by: "person".to_owned(), ..Caller::default() };
         params["caller"] = serde_json::to_value(caller).unwrap_or(Value::Null);
         self.ctx()?.call(method, params).await
     }

@@ -31,12 +31,22 @@ serving figures, its containers, its agents' limit). The frame host answers ever
 go to the frame, a member's model is served as a client of the frame, a member's window reaches the
 frame's port, and pages open in the frame's window.
 
+What the app serves in its mesh plugin itself goes to `cortex_mesh::frame::main_with` as an
+`Extra`: methods of the `mesh` category it answers (`methods`, `call`), the mesh's events it acts on
+(`topics`, `event`, told after they are published), and methods of its own that a member that may
+work here calls on this computer as its window would (`serve_members`, exact names). `main` is
+`main_with` with nothing extra. A process that runs several plugins (a phone's) runs the mesh as
+one of its tasks with `frame::serve_with(config, plugin, amend, extra, env, stream)`: the
+`PluginEnv` (with the frame's token, `frame_token`) and the frame connection come from the caller,
+nothing from the process's environment. On a phone the app first gives the mesh its secret store
+(`identity::use_store`): the mesh's keys are kept there, never in a file.
+
 ## An app without a frame
 
 It implements `Host`: its options, its calls (`model.*`, the `frame.*` the card reads, the
 `memory@1` methods the mesh keeps its records through, its shared services), its events, and
 whichever of the optional hooks it serves (`amend_card`, `route`, `window_ticket`, `serve_window`,
-`show_page`, `close_page`, `serve_live`, `news`, `server_stands`). It makes `Mesh::new(config, home)`, attaches its host
+`show_page`, `close_page`, `serve_live`, `news`, `server_stands`, `serves_members`). It makes `Mesh::new(config, home)`, attaches its host
 (`Mesh::attach`), starts the network (`Mesh::start_net`), hands its events to `Mesh::heard` and its
 `mesh.*` calls to `Mesh::handle`, and calls `Mesh::stop` when it closes.
 
@@ -48,3 +58,12 @@ reads "connected" (`Mesh::connection`, `Mesh::connections`) as "there", and neve
 in turn: what everyone should know is news (`Mesh::publish_news`, at most 8 KB an item), who offers
 something is `Mesh::offering`, and a member's card is `Mesh::card_of`. `Mesh::members` is shared, not
 copied.
+
+## Files a member sends
+
+`mesh.file.send {member, path}` sends one file as a stream, any size; it keeps its own name
+(`<sha256>/<name>`). A file for a call there (a lent job's input) lands in the member's
+`mesh/inbox/` and goes a day later. With `to_person` it is for the person at the member: it lands
+in `mesh/received/`, stays until the app moves it, and the member's mesh publishes
+`mesh.file.received {member, member_name, name, path, bytes}` for its app to show. A member takes
+files while it lends, and from a member that may work on it at any time.

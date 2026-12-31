@@ -307,8 +307,11 @@ fn outermost(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
 impl Policy {
     pub fn new(cortex_home: &Path, data_dir: &Path, extra: &[String]) -> Policy {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         let exec = Path::new(SANDBOX_EXEC).is_file().then(|| PathBuf::from(SANDBOX_EXEC));
+        // Only macOS has `sandbox-exec`: elsewhere (a phone) no command is ever confined or started.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let exec = None;
         let mut roots = vec![cortex_home.to_path_buf(), data_dir.to_path_buf()];
         roots.extend(temp_roots());
         let mut files = Vec::new();

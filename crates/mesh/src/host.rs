@@ -92,6 +92,13 @@ pub trait Host: Send + Sync + 'static {
         false
     }
 
+    /// Methods of the app (whole names) that a member that may work here calls on this computer as
+    /// its own window would, beside the person's `serve_members` prefixes: what the app's own
+    /// computers in the network hand it (a token a member gives). None by default.
+    fn serves_members(&self) -> &[String] {
+        &[]
+    }
+
     /// What only the app knows about itself, added to this computer's card after the mesh built it.
     fn amend_card<'a>(&'a self, card: &'a mut Card) -> BoxFuture<'a, ()> {
         let _ = card;
