@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.2.1
+
+- **Rust 1.99.1** (`rust-toolchain.toml`; `cortex-mesh` `rust-version = "1.99"`): the SDK builds
+  with Rust 1.99.1, and `cortex-mesh` needs at least Rust 1.99. A member's count of open calls is
+  lowered with `AtomicU32::try_update`, the new name of `fetch_update`, so building it gives no
+  deprecation warning. Nothing on the wire changed. An app that builds `cortex-mesh` uses Rust 1.99
+  or newer.
+
 ## 3.2.0
 
 - **Several plugins in one process** (`cortex-protocol`; `docs/protocol.md`): `run_plugin_with(hello,

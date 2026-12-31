@@ -965,7 +965,7 @@ impl Mesh {
         if spare {
             self.spared.fetch_add(1, Ordering::SeqCst);
         } else {
-            let _ = self.spared.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |calls| calls.checked_sub(1));
+            let _ = self.spared.try_update(Ordering::SeqCst, Ordering::SeqCst, |calls| calls.checked_sub(1));
         }
     }
 }

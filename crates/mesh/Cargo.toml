@@ -4,7 +4,7 @@ description = "The mesh: this person's computers and apps linked by key, pairing
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version = "1.95"
+rust-version = "1.99"
 publish = false
 
 [dependencies]
